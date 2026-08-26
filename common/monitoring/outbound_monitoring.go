@@ -581,6 +581,10 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string) (adapter
 
 	idx := m.currentLinkIndex.Load()
 
+	if skipper, ok := out.outbound.(interface{ SkipURLTest() bool }); ok && skipper.SkipURLTest() {
+		return adapter.URLTestHistory{Time: time.Now(), Delay: 1}, nil
+	}
+
 	ctx, cancel := context.WithTimeout(parent, m.urlTestTimeout)
 	defer cancel()
 

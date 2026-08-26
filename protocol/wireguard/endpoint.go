@@ -174,6 +174,14 @@ func (w *Endpoint) IsReady() bool {
 	return w.started
 }
 
+// SkipURLTest reports that the generic URL test (dialing an Internet URL
+// through the tunnel) is meaningless for this endpoint: with a restricted
+// AllowedIPs set (split tunnel) the test target is never routed through the
+// tunnel, so the test can never succeed.
+func (w *Endpoint) SkipURLTest() bool {
+	return !w.fullRange
+}
+
 func (w *Endpoint) Close() error {
 	return w.endpoint.Close()
 }
