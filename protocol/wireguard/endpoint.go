@@ -41,9 +41,19 @@ type Endpoint struct {
 	localAddresses []netip.Prefix
 	endpoint       *wireguard.Endpoint
 	started        bool
+	fullRange      bool
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WireGuardEndpointOptions) (adapter.Endpoint, error) {
+	fullRange := false
+	for _, peer := range options.Peers {
+		for _, allowedIP := range peer.AllowedIPs {
+			if allowedIP.Bits() == 0 {
+				fullRange = true
+				break
+			}
+		}
+	}
 	ep := &Endpoint{
 		Adapter:        endpoint.NewAdapterWithDialerOptions(C.TypeWireGuard, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
 		ctx:            ctx,
@@ -51,6 +61,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
 		logger:         logger,
 		localAddresses: options.Address,
+		fullRange:      fullRange,
 	}
 	if options.Detour != "" && options.ListenPort != 0 {
 		return nil, E.New("`listen_port` is conflict with `detour`")
@@ -130,6 +141,12 @@ func (w *Endpoint) Start(stage adapter.StartStage) error {
 	return nil
 }
 func (w *Endpoint) readyChecker() {
+	if !w.fullRange {
+		// With a restricted AllowedIPs set (split tunnel), probing https://1.1.1.1
+		// through the tunnel can never succeed; mark the endpoint ready directly.
+		w.started = true
+		return
+	}
 
 	for i := 0; i < 30; i++ {
 		select {
