@@ -460,9 +460,16 @@ func (r *Router) LookupReverseMapping(ip netip.Addr) (string, bool) {
 	return domain, loaded
 }
 
+// ResetNetwork drops every cached answer and closes the cached transport
+// sockets (UDP/h2/h3) after a network change. It deliberately does NOT call
+// platformInterface.ClearDNSCache(): on iOS that path used to call
+// setTunnelNetworkSettings(nil), which tears the tunnel down and makes the
+// system re-assert the VPN connection. Resetting the sing-box caches is
+// sufficient and side-effect free.
 func (r *Router) ResetNetwork() {
-	r.ClearCache()
+	r.client.ClearCache()
 	for _, transport := range r.transport.Transports() {
 		transport.Reset()
 	}
+	r.logger.Info("dns: reset network caches and transports")
 }

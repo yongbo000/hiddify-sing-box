@@ -2,8 +2,10 @@ package transport
 
 import (
 	"context"
+	"net"
 	"os"
 	"sync"
+	"time"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
@@ -142,4 +144,20 @@ func (t *BaseTransport) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), C.TCPTimeout)
 	defer cancel()
 	return t.Shutdown(ctx)
+}
+
+// setExchangeDeadline bounds a DNS exchange by the caller's context deadline.
+// Without it a peer that accepts the connection but never answers blocks the
+// read forever, which in turn holds the DNS client's per-question cacheLock
+// until the 5 minute hard timeout. Fall back to the global DNS timeout when the
+// context carries no deadline.
+func setExchangeDeadline(ctx context.Context, conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(C.DNSTimeout))
+	}
 }

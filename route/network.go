@@ -56,6 +56,18 @@ type NetworkManager struct {
 	wifiState              adapter.WIFIState
 	wifiStateMutex         sync.RWMutex
 	started                bool
+
+	// ctx is retained so the DNS router can be resolved lazily: the router is
+	// registered in the service context before this manager is constructed,
+	// but resolving it eagerly in the constructor is fragile when a caller
+	// builds the network manager standalone (tests, re-init paths).
+	ctx context.Context
+	// dnsRouter receives network-change notifications so stale DNS cache
+	// entries and dead UDP/TLS transport sockets are dropped on WiFi <-> 5G
+	// switches. ResetNetwork can fire from the interface monitor and the
+	// Windows power listener at once, so the lazy resolution is guarded.
+	dnsRouter      adapter.DNSRouter
+	dnsRouterMutex sync.Mutex
 }
 
 func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options option.RouteOptions, dnsOptions option.DNSOptions) (*NetworkManager, error) {
@@ -94,7 +106,11 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
 		inbound:           service.FromContext[adapter.InboundManager](ctx),
 		outbound:          service.FromContext[adapter.OutboundManager](ctx),
 		needWIFIState:     hasRule(options.Rules, isWIFIRule) || hasDNSRule(dnsOptions.Rules, isWIFIDNSRule),
+		ctx:               ctx,
 	}
+	// Resolve the DNS router eagerly when it is already available, and fall
+	// back to a lazy lookup from Start/ResetNetwork otherwise (see dnsRouterFor).
+	nm.dnsRouter = service.FromContext[adapter.DNSRouter](ctx)
 	if options.DefaultNetworkStrategy != nil {
 		if options.DefaultInterface != "" {
 			return nil, E.New("`default_network_strategy` is conflict with `default_interface`")
@@ -152,6 +168,7 @@ func (r *NetworkManager) Start(stage adapter.StartStage) error {
 			}
 		}
 	case adapter.StartStateStart:
+		r.dnsRouter = r.dnsRouterFor()
 		if runtime.GOOS == "windows" {
 			powerListener, err := winpowrprof.NewEventListener(r.notifyWindowsPowerEvent)
 			if err == nil {
@@ -188,6 +205,7 @@ func (r *NetworkManager) Start(stage adapter.StartStage) error {
 			}
 		}
 	case adapter.StartStatePostStart:
+		r.dnsRouter = r.dnsRouterFor()
 		if r.needWIFIState && !(r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor()) {
 			wifiMonitor, err := settings.NewWIFIMonitor(r.onWIFIStateChanged)
 			if err != nil {
@@ -452,6 +470,13 @@ func (r *NetworkManager) UpdateWIFIState() {
 func (r *NetworkManager) ResetNetwork() {
 	conntrack.Close()
 
+	// Drop cached DNS answers and the underlying UDP/TLS transport sockets:
+	// after a WiFi <-> cellular switch (or a VPN re-assert) those sockets are
+	// bound to a dead interface and would otherwise blackhole every query.
+	if dnsRouter := r.dnsRouterFor(); dnsRouter != nil {
+		dnsRouter.ResetNetwork()
+	}
+
 	for _, endpoint := range r.endpoint.Endpoints() {
 		listener, isListener := endpoint.(adapter.InterfaceUpdateListener)
 		if isListener {
@@ -472,6 +497,23 @@ func (r *NetworkManager) ResetNetwork() {
 			listener.InterfaceUpdated()
 		}
 	}
+}
+
+// dnsRouterFor returns the DNS router, resolving it lazily from the retained
+// service context when it was not available at construction time. Some hosts
+// (iOS packet tunnel restarts, standalone tests) build the manager before the
+// router is registered, so a nil field must not mean "no DNS reset".
+func (r *NetworkManager) dnsRouterFor() adapter.DNSRouter {
+	r.dnsRouterMutex.Lock()
+	defer r.dnsRouterMutex.Unlock()
+	if r.dnsRouter != nil {
+		return r.dnsRouter
+	}
+	if r.ctx == nil {
+		return nil
+	}
+	r.dnsRouter = service.FromContext[adapter.DNSRouter](r.ctx)
+	return r.dnsRouter
 }
 
 func (r *NetworkManager) notifyInterfaceUpdate(defaultInterface *control.Interface, flags int) {
