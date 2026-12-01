@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"time"
 
-	"github.com/sagernet/sing-box/hiddify/ipinfo"
 	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/common/varbin"
 )
@@ -20,11 +19,33 @@ type ClashServer interface {
 	HistoryStorage() URLTestHistoryStorage
 }
 
+// IpInfo holds optional geolocation data reported by external IP checkers.
+// The slim build no longer performs those lookups, but the type is kept here so
+// existing protobuf/JSON clients that read the field keep compiling.
+type IpInfo struct {
+	IP          string  `json:"ip"`
+	CountryCode string  `json:"country_code"`
+	Region      string  `json:"region,omitempty"`
+	City        string  `json:"city,omitempty"`
+	ASN         int     `json:"asn,omitempty"`
+	Org         string  `json:"org,omitempty"`
+	Latitude    float64 `json:"latitude,omitempty"`
+	Longitude   float64 `json:"longitude,omitempty"`
+	PostalCode  string  `json:"postal_code,omitempty"`
+}
+
+func (ip *IpInfo) String() string {
+	if ip == nil {
+		return ""
+	}
+	return ip.IP + " " + ip.CountryCode
+}
+
 type URLTestHistory struct {
-	Time        time.Time      `json:"time"`
-	Delay       uint16         `json:"delay"`
-	IpInfo      *ipinfo.IpInfo `json:"ipinfo"`
-	IsFromCache bool           `json:"from_cache"`
+	Time        time.Time `json:"time"`
+	Delay       uint16    `json:"delay"`
+	IpInfo      *IpInfo   `json:"ipinfo"`
+	IsFromCache bool      `json:"from_cache"`
 }
 
 type URLTestHistoryStorage interface {

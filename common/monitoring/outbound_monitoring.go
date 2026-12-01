@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"sort"
 	"sync"
@@ -18,7 +17,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service"
 
-	"github.com/sagernet/sing-box/hiddify/ipinfo"
 	"github.com/sagernet/sing/common/x/list"
 
 	"github.com/sagernet/sing/common"
@@ -604,24 +602,10 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string) (adapter
 		return his, parent.Err()
 	default:
 	}
-	if out.history.IpInfo == nil || out.from_cache {
-
-		ctx, cancel2 := context.WithTimeout(parent, m.urlTestTimeout)
-		defer cancel2()
-
-		newip, t, err := ipinfo.GetIpInfo(m.logger, ctx, out.outbound)
-		if err == nil {
-			his.IpInfo = mergeIpInfo(out.history.IpInfo, newip)
-			if t < his.Delay {
-				his.Delay = t
-			}
-		}
-	}
-	if his.IpInfo != nil {
-		m.logger.Info("outbound ", tag, " IP ", fmt.Sprint(his.IpInfo), " (", his.Delay, "ms): ", err)
-	} else {
-		m.logger.Info("outbound ", tag, " , IP: -          (", his.Delay, "ms)")
-	}
+	// External IP-geolocation lookups were removed in this slim build: after a
+	// successful latency test no outbound request is made other than the probe
+	// itself. IpInfo stays nil for all histories.
+	m.logger.Info("outbound ", tag, " , IP: -          (", his.Delay, "ms)")
 	return his, nil
 }
 
@@ -778,23 +762,6 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 
 	m.emitGroupEvent(state.groupTags)
 	return &state.history
-}
-
-func mergeIpInfo(old, new *ipinfo.IpInfo) *ipinfo.IpInfo {
-	if old == nil {
-		return new
-	}
-	if new == nil {
-		return old
-	}
-	new2 := *new // copy
-	if new2.CountryCode == "" {
-		new2.CountryCode = old.CountryCode
-	}
-	if new2.Org == "" {
-		new2.Org = old.Org
-	}
-	return &new2
 }
 
 func (m *OutboundMonitoring) collectCycleTargets() []string {

@@ -3,7 +3,6 @@ package libbox
 import (
 	"net"
 	"net/http"
-	_ "net/http/pprof"
 	"strconv"
 )
 

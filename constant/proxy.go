@@ -36,12 +36,9 @@ const (
 	TypeCCM          = "ccm"
 	TypeOCM          = "ocm"
 
-	TypeHInvalidConfig = "hinvalid" //H
-	TypeXray           = "xray"     //H
-	TypeCustom         = "custom"   //H
-	TypeAwg            = "awg"      //H
-	TypeBalancer       = "balancer" //H
-	TypeDNSTT          = "dnstt"    //H
+	TypeXray   = "xray"   //H
+	TypeCustom = "custom" //H
+	TypeDNSTT  = "dnstt"  //H
 )
 
 const (
@@ -107,8 +104,6 @@ func ProxyDisplayName(proxyType string) string {
 		return "Selector"
 	case TypeURLTest:
 		return "URLTest"
-	case TypeHInvalidConfig:
-		return "Invalid"
 	case TypeXray:
 		return "xray"
 	case TypeCustom:
@@ -117,10 +112,6 @@ func ProxyDisplayName(proxyType string) string {
 		return "Tunnel Client"
 	case TypeTunnelServer:
 		return "Tunnel Server"
-	case TypeAwg:
-		return "Awg"
-	case TypeBalancer:
-		return "Balancer"
 	default:
 		return "Unknown"
 	}
