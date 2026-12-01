@@ -93,4 +93,6 @@ require (
 )
 
 // replace github.com/sagernet/wireguard-go => github.com/hiddify/wireguard-go v0.0.0-20260207195137-b12022450359
+replace github.com/sagernet/sing-vmess => ./replace/sing-vmess
+
 replace github.com/sagernet/wireguard-go => ./replace/wireguard-go

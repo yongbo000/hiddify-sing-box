@@ -32,7 +32,7 @@ var _ adapter.LifecycleService = (*OutboundMonitoring)(nil)
 var _ adapter.InterfaceUpdateListener = (*OutboundMonitoring)(nil)
 
 const (
-	defaultWorkerCount    = 10
+	defaultWorkerCount    = 2
 	defaultDebounceWindow = 500 * time.Millisecond
 	defaultURLTestTimeout = 5 * time.Second
 	defaultIdleTimeout    = 10 * time.Minute
@@ -92,8 +92,18 @@ type OutboundMonitoring struct {
 	closerOnce  sync.Once
 }
 
-// InterfaceUpdated implements [adapter.InterfaceUpdateListener].
+// InterfaceUpdated implements [adapter.InterfaceUpdateListener]: a network
+// switch invalidates every cached latency so the cycle genuinely re-tests
+// instead of skipping outbounds whose history is younger than mainInterval.
 func (m *OutboundMonitoring) InterfaceUpdated() {
+	for tag, state := range m.outbounds {
+		if _, isGroup := m.groups[tag]; isGroup {
+			continue
+		}
+		state.mu.Lock()
+		state.invalid = true
+		state.mu.Unlock()
+	}
 	m.startCycleOnce()
 }
 
@@ -346,7 +356,10 @@ func (m *OutboundMonitoring) stopTimerWorkers() {
 
 func (m *OutboundMonitoring) SignalChange(outboundTag string) error {
 	if grp, ok := m.groups[outboundTag]; ok {
-		grp.notifyCh <- struct{}{}
+		select {
+		case grp.notifyCh <- struct{}{}:
+		default:
+		}
 		return nil
 	}
 	state := m.getState(outboundTag)
@@ -355,7 +368,10 @@ func (m *OutboundMonitoring) SignalChange(outboundTag string) error {
 	}
 	for _, groupTag := range state.groupTags {
 		if grp, ok := m.groups[groupTag]; ok {
-			grp.notifyCh <- struct{}{}
+			select {
+			case grp.notifyCh <- struct{}{}:
+			default:
+			}
 		}
 	}
 	return nil

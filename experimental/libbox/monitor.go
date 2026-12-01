@@ -93,7 +93,7 @@ func (m *platformDefaultInterfaceMonitor) updateDefaultInterface(interfaceName s
 		return
 	}
 	m.defaultInterface = newInterface
-	if oldInterface != nil && oldInterface.Name == m.defaultInterface.Name && oldInterface.Index == m.defaultInterface.Index {
+	if oldInterface != nil && oldInterface.Equals(*m.defaultInterface) {
 		m.defaultInterfaceAccess.Unlock()
 		return
 	}

@@ -10,6 +10,8 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -36,10 +38,13 @@ type Endpoint struct {
 	allowedAddress []netip.Prefix
 	tunDevice      Device
 	natDevice      NatDevice
+	access         sync.Mutex
 	device         *device.Device
 	allowedIPs     *device.AllowedIPs
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
+	closed         bool
+	resolving      atomic.Bool
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
@@ -134,13 +139,16 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 }
 
 func (e *Endpoint) Start(resolve bool) error {
-	if common.Any(e.peers, func(peer peerConfig) bool {
+	e.access.Lock()
+	peers := append([]peerConfig(nil), e.peers...)
+	e.access.Unlock()
+	if common.Any(peers, func(peer peerConfig) bool {
 		return !peer.endpoint.IsValid() && peer.destination.IsFqdn()
 	}) {
 		if !resolve {
 			return nil
 		}
-		for peerIndex, peer := range e.peers {
+		for peerIndex, peer := range peers {
 			if peer.endpoint.IsValid() || !peer.destination.IsFqdn() {
 				continue
 			}
@@ -148,7 +156,7 @@ func (e *Endpoint) Start(resolve bool) error {
 			if err != nil {
 				return E.Cause(err, "resolve endpoint domain for peer[", peerIndex, "]: ", peer.destination)
 			}
-			e.peers[peerIndex].endpoint = netip.AddrPortFrom(destinationAddress, peer.destination.Port)
+			peers[peerIndex].endpoint = netip.AddrPortFrom(destinationAddress, peer.destination.Port)
 		}
 	} else if resolve {
 		return nil
@@ -163,15 +171,15 @@ func (e *Endpoint) Start(resolve bool) error {
 			connectAddr netip.AddrPort
 			reserved    [3]uint8
 		)
-		if len(e.peers) == 1 && e.peers[0].endpoint.IsValid() {
+		if len(peers) == 1 && peers[0].endpoint.IsValid() {
 			isConnect = true
-			connectAddr = e.peers[0].endpoint
-			reserved = e.peers[0].reserved
+			connectAddr = peers[0].endpoint
+			reserved = peers[0].reserved
 		}
 		bind = NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, isConnect, connectAddr, reserved)
 	}
-	if isWgListener || len(e.peers) > 1 {
-		for _, peer := range e.peers {
+	if isWgListener || len(peers) > 1 {
+		for _, peer := range peers {
 			if peer.reserved != [3]uint8{} {
 				bind.SetReservedForEndpoint(peer.endpoint, peer.reserved)
 			}
@@ -198,19 +206,27 @@ func (e *Endpoint) Start(resolve bool) error {
 	wgDevice := device.NewDevice(e.options.Context, deviceInput, bind, logger, e.options.Workers)
 	e.tunDevice.SetDevice(wgDevice)
 	ipcConf := e.ipcConf
-	for _, peer := range e.peers {
+	for _, peer := range peers {
 		ipcConf += peer.GenerateIpcLines()
 	}
 	err = wgDevice.IpcSet(ipcConf)
 	if err != nil {
+		wgDevice.Close()
 		return E.Cause(err, "setup wireguard: \n", ipcConf)
 	}
-	e.device = wgDevice
-	e.pause = service.FromContext[pause.Manager](e.options.Context)
-	if e.pause != nil {
-		e.pauseCallback = e.pause.RegisterCallback(e.onPauseUpdated)
+	allowedIPs := (*device.AllowedIPs)(unsafe.Pointer(reflect.Indirect(reflect.ValueOf(wgDevice)).FieldByName("allowedips").UnsafeAddr()))
+	pauseManager := service.FromContext[pause.Manager](e.options.Context)
+	var pauseCallback *list.Element[pause.Callback]
+	if pauseManager != nil {
+		pauseCallback = pauseManager.RegisterCallback(e.onPauseUpdated)
 	}
-	e.allowedIPs = (*device.AllowedIPs)(unsafe.Pointer(reflect.Indirect(reflect.ValueOf(wgDevice)).FieldByName("allowedips").UnsafeAddr()))
+	e.access.Lock()
+	e.peers = peers
+	e.device = wgDevice
+	e.allowedIPs = allowedIPs
+	e.pause = pauseManager
+	e.pauseCallback = pauseCallback
+	e.access.Unlock()
 	return nil
 }
 
@@ -229,16 +245,37 @@ func (e *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (e *Endpoint) Close() error {
-	if e.device != nil {
-		e.device.Close()
+	e.access.Lock()
+	if e.closed {
+		e.access.Unlock()
+		return nil
 	}
-	if e.pauseCallback != nil {
-		e.pause.UnregisterCallback(e.pauseCallback)
+	e.closed = true
+	dev := e.device
+	e.device = nil
+	e.allowedIPs = nil
+	pauseManager := e.pause
+	pauseCallback := e.pauseCallback
+	e.pauseCallback = nil
+	e.access.Unlock()
+	// Never hold e.access while calling into wireguard-go: device.Close waits
+	// for internal goroutines which may call back into the bind.
+	if dev != nil {
+		dev.Close()
+	}
+	if pauseManager != nil && pauseCallback != nil {
+		pauseManager.UnregisterCallback(pauseCallback)
 	}
 	return nil
 }
 
 func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
+	// Hold e.access for the lookup itself: Close clears e.allowedIPs under the
+	// same lock, so the table can never be consulted after the device is torn
+	// down. allowedips.Lookup only takes its own radix-tree mutex and never
+	// calls back into this endpoint, so there is no lock inversion.
+	e.access.Lock()
+	defer e.access.Unlock()
 	if e.allowedIPs == nil {
 		return nil
 	}
@@ -253,12 +290,117 @@ func (e *Endpoint) NewDirectRouteConnection(metadata adapter.InboundContext, rou
 }
 
 func (e *Endpoint) onPauseUpdated(event int) {
+	e.access.Lock()
+	dev := e.device
+	closed := e.closed
+	e.access.Unlock()
+	if dev == nil || closed {
+		return
+	}
 	switch event {
 	case pause.EventDevicePaused, pause.EventNetworkPause:
-		e.device.Down()
+		_ = dev.Down()
 	case pause.EventDeviceWake, pause.EventNetworkWake:
-		e.device.Up()
+		_ = dev.Up()
 	}
+}
+
+// InterfaceUpdated re-binds the WireGuard UDP socket after a network switch and
+// re-resolves domain peers so roaming between WiFi and cellular recovers in one
+// round trip instead of waiting for the next handshake timeout.
+func (e *Endpoint) InterfaceUpdated() {
+	e.access.Lock()
+	if e.closed || e.device == nil {
+		e.access.Unlock()
+		return
+	}
+	dev := e.device
+	hasFqdnPeer := common.Any(e.peers, func(peer peerConfig) bool {
+		return peer.destination.IsFqdn()
+	})
+	e.access.Unlock()
+	// Do not hold e.access while calling into wireguard-go: BindUpdate and
+	// IpcSet take internal device locks which may be held by goroutines that
+	// call back into this endpoint.
+	if err := dev.BindUpdate(); err != nil {
+		e.options.Logger.Warn("wireguard bind update: ", err)
+	}
+	dev.SendKeepalivesToPeersWithCurrentKeypair()
+	if !hasFqdnPeer || e.options.ResolvePeer == nil {
+		return
+	}
+	if !e.resolving.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer e.resolving.Store(false)
+		e.resolvePeers()
+	}()
+}
+
+func (e *Endpoint) resolvePeers() {
+	e.access.Lock()
+	if e.closed || e.device == nil {
+		e.access.Unlock()
+		return
+	}
+	dev := e.device
+	peers := make([]peerConfig, len(e.peers))
+	copy(peers, e.peers)
+	e.access.Unlock()
+	type peerUpdate struct {
+		index    int
+		endpoint netip.AddrPort
+		ipc      string
+	}
+	var updates []peerUpdate
+	for peerIndex, peer := range peers {
+		if !peer.destination.IsFqdn() {
+			continue
+		}
+		resolvedAddress, err := e.options.ResolvePeer(peer.destination.Fqdn)
+		if err != nil {
+			e.options.Logger.Warn("wireguard resolve peer ", peer.destination, ": ", err)
+			continue
+		}
+		newEndpoint := netip.AddrPortFrom(resolvedAddress, peer.destination.Port)
+		if peer.endpoint == newEndpoint {
+			continue
+		}
+		updates = append(updates, peerUpdate{
+			index:    peerIndex,
+			endpoint: newEndpoint,
+			// update_only guarantees a resolution race can never create a
+			// duplicate peer, and sending only endpoint keeps the configured
+			// allowed_ips / preshared_key / keepalive intact.
+			ipc: "public_key=" + peer.publicKeyHex + "\nupdate_only=true\nendpoint=" + newEndpoint.String() + "\n",
+		})
+	}
+	if len(updates) == 0 {
+		return
+	}
+	e.access.Lock()
+	if e.closed || e.device == nil || e.device != dev {
+		e.access.Unlock()
+		return
+	}
+	for _, update := range updates {
+		e.peers[update.index].endpoint = update.endpoint
+	}
+	singlePeer := len(e.peers) == 1
+	e.access.Unlock()
+	if singlePeer {
+		if clientBind, isClientBind := dev.Bind().(*ClientBind); isClientBind && len(updates) == 1 {
+			clientBind.UpdateConnectAddr(updates[0].endpoint)
+		}
+	}
+	for _, update := range updates {
+		if err := dev.IpcSet(update.ipc); err != nil {
+			e.options.Logger.Warn("wireguard update peer endpoint: ", err)
+			continue
+		}
+	}
+	dev.SendKeepalivesToPeersWithCurrentKeypair()
 }
 
 type peerConfig struct {
@@ -289,8 +431,11 @@ func (c peerConfig) GenerateIpcLines() string {
 }
 
 func (e *Endpoint) IsReady() bool {
-	if e.device == nil {
+	e.access.Lock()
+	dev := e.device
+	e.access.Unlock()
+	if dev == nil {
 		return false
 	}
-	return e.device.IsUnderLoad()
+	return dev.IsUnderLoad()
 }

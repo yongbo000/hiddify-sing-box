@@ -14,6 +14,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/conntrack"
+	"github.com/sagernet/sing-box/common/monitoring"
 	"github.com/sagernet/sing-box/common/settings"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	C "github.com/sagernet/sing-box/constant"
@@ -495,6 +496,12 @@ func (r *NetworkManager) ResetNetwork() {
 		listener, isListener := outbound.(adapter.InterfaceUpdateListener)
 		if isListener {
 			listener.InterfaceUpdated()
+		}
+	}
+
+	if r.ctx != nil {
+		if mon := monitoring.Get(r.ctx); mon != nil {
+			mon.InterfaceUpdated()
 		}
 	}
 }

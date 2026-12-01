@@ -119,7 +119,11 @@ func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr
 	if err != nil {
 		return nil, err
 	}
-	tlsConn, err := aTLS.ClientHandshake(ctx, conn, d.config)
+	tlsConn, err := func() (Conn, error) {
+		handshakeCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+		defer cancel()
+		return aTLS.ClientHandshake(handshakeCtx, conn, d.config)
+	}()
 	if err != nil {
 		conn.Close()
 		var echErr *tls.ECHRejectionError

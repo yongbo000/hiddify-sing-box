@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -27,6 +28,7 @@ import (
 )
 
 var _ adapter.OutboundWithPreferredRoutes = (*Endpoint)(nil)
+var _ adapter.InterfaceUpdateListener = (*Endpoint)(nil)
 
 func RegisterEndpoint(registry *endpoint.Registry) {
 	endpoint.Register[option.WireGuardEndpointOptions](registry, C.TypeWireGuard, NewEndpoint)
@@ -40,7 +42,7 @@ type Endpoint struct {
 	logger         logger.ContextLogger
 	localAddresses []netip.Prefix
 	endpoint       *wireguard.Endpoint
-	started        bool
+	started        atomic.Bool
 	fullRange      bool
 }
 
@@ -108,16 +110,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 			}
 			return endpointAddresses[0], nil
 		},
-		Peers: common.Map(options.Peers, func(it option.WireGuardPeer) wireguard.PeerOptions {
-			return wireguard.PeerOptions{
-				Endpoint:                    M.ParseSocksaddrHostPort(it.Address, it.Port),
-				PublicKey:                   it.PublicKey,
-				PreSharedKey:                it.PreSharedKey,
-				AllowedIPs:                  it.AllowedIPs,
-				PersistentKeepaliveInterval: it.PersistentKeepaliveInterval,
-				Reserved:                    it.Reserved,
-			}
-		}),
+		Peers:                      common.Map(options.Peers, peerOptionsFromOption),
 		Workers:                    options.Workers,
 		PreallocatedBuffersPerPool: options.PreallocatedBuffersPerPool,
 		DisablePauses:              options.DisablePauses,
@@ -130,13 +123,39 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	return ep, nil
 }
 
+// defaultPersistentKeepalive is used for client peers with an explicit remote
+// endpoint and no configured keepalive: without it, mobile CGNAT mappings
+// expire after 30-60s of idling and the tunnel silently blackholes until the
+// next handshake timeout.
+const defaultPersistentKeepalive uint16 = 25
+
+func peerOptionsFromOption(it option.WireGuardPeer) wireguard.PeerOptions {
+	keepaliveInterval := it.PersistentKeepaliveInterval
+	if keepaliveInterval == 0 && it.Address != "" && it.Port != 0 {
+		keepaliveInterval = defaultPersistentKeepalive
+	}
+	return wireguard.PeerOptions{
+		Endpoint:                    M.ParseSocksaddrHostPort(it.Address, it.Port),
+		PublicKey:                   it.PublicKey,
+		PreSharedKey:                it.PreSharedKey,
+		AllowedIPs:                  it.AllowedIPs,
+		PersistentKeepaliveInterval: keepaliveInterval,
+		Reserved:                    it.Reserved,
+	}
+}
+
 func (w *Endpoint) Start(stage adapter.StartStage) error {
 	switch stage {
 	case adapter.StartStateStart:
 		return w.endpoint.Start(false)
 	case adapter.StartStatePostStart:
+		// Start (and fully initialize the underlying device) before the
+		// readiness probe starts dialing through the endpoint.
+		if err := w.endpoint.Start(true); err != nil {
+			return err
+		}
 		go w.readyChecker()
-		return w.endpoint.Start(true)
+		return nil
 	}
 	return nil
 }
@@ -144,7 +163,7 @@ func (w *Endpoint) readyChecker() {
 	if !w.fullRange {
 		// With a restricted AllowedIPs set (split tunnel), probing https://1.1.1.1
 		// through the tunnel can never succeed; mark the endpoint ready directly.
-		w.started = true
+		w.started.Store(true)
 		return
 	}
 
@@ -163,7 +182,7 @@ func (w *Endpoint) readyChecker() {
 			// 	return
 			// case <-time.After(time.Second):
 			// }
-			w.started = true
+			w.started.Store(true)
 			monitoring.Get(w.ctx).TestNow(w.Tag())
 			return
 		}
@@ -171,7 +190,16 @@ func (w *Endpoint) readyChecker() {
 
 }
 func (w *Endpoint) IsReady() bool {
-	return w.started
+	return w.started.Load()
+}
+
+// InterfaceUpdated implements [adapter.InterfaceUpdateListener]: it lets the
+// underlying transport re-bind its sockets and re-resolve domain peers after
+// a network switch.
+func (w *Endpoint) InterfaceUpdated() {
+	if w.endpoint != nil {
+		w.endpoint.InterfaceUpdated()
+	}
 }
 
 // SkipURLTest reports that the generic URL test (dialing an Internet URL

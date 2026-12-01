@@ -77,7 +77,9 @@ func (c *ClientBind) connect() (*wireConn, error) {
 		}
 	}
 	if c.isConnect {
-		udpConn, err := c.dialer.DialContext(c.bindCtx, N.NetworkUDP, M.SocksaddrFromNetIP(c.connectAddr))
+		// c.connAccess is already held for the whole critical section.
+		connectAddr := c.connectAddr
+		udpConn, err := c.dialer.DialContext(c.bindCtx, N.NetworkUDP, M.SocksaddrFromNetIP(connectAddr))
 		if err != nil {
 			return nil, err
 		}
@@ -158,6 +160,20 @@ func (c *ClientBind) Close() error {
 	defer c.connAccess.Unlock()
 	common.Close(common.PtrOrNil(c.conn))
 	return nil
+}
+
+// UpdateConnectAddr changes the destination used by single-peer connects
+// (e.g. after a domain peer was re-resolved for a new IP).
+func (c *ClientBind) UpdateConnectAddr(addr netip.AddrPort) {
+	c.connAccess.Lock()
+	if c.connectAddr != addr {
+		c.connectAddr = addr
+		if c.conn != nil {
+			_ = c.conn.Close()
+			c.conn = nil
+		}
+	}
+	c.connAccess.Unlock()
 }
 
 func (c *ClientBind) SetMark(mark uint32) error {
