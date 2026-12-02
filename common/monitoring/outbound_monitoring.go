@@ -34,10 +34,17 @@ var _ adapter.InterfaceUpdateListener = (*OutboundMonitoring)(nil)
 const (
 	defaultWorkerCount    = 2
 	defaultDebounceWindow = 500 * time.Millisecond
-	defaultURLTestTimeout = 5 * time.Second
+	defaultURLTestTimeout = 10 * time.Second
 	defaultIdleTimeout    = 10 * time.Minute
 	defaultInterval       = 5 * time.Minute
 	defaultURLTest        = "https://www.gstatic.com/generate_204"
+
+	// recentLiveResultWindow is how long a successful live probe is trusted to
+	// outrank a failed re-probe. A fresh success (e.g. 106ms) followed within
+	// this window by a transient timeout must not be clobbered with
+	// TimeoutDelay, otherwise the scheduler re-probes immediately and the same
+	// transient timeout repeats.
+	recentLiveResultWindow = 10 * time.Second
 )
 
 // func RegisterService(registry *boxService.Registry) {
@@ -73,6 +80,10 @@ type OutboundMonitoring struct {
 	urlTestTimeout   time.Duration
 	workersCount     int
 	history          adapter.URLTestHistoryStorage
+
+	// testFn overrides the real URL tester. It is unexported and only set by
+	// in-package tests; production always leaves it nil.
+	testFn func(parent context.Context, tag string) (adapter.URLTestHistory, error)
 
 	mainTicker *time.Ticker
 
@@ -529,17 +540,31 @@ func (m *OutboundMonitoring) executeTask(task *testTask) {
 		return
 	}
 
+	// Atomically check-and-set the in-flight flag under the state lock. A task
+	// that arrives while another probe for this outbound is running must not
+	// start a duplicate (and must not clear the in-flight flag on return), so
+	// the flag-clearing defer is installed only after this check.
 	state.mu.Lock()
+	if state.testing {
+		history := state.history
+		state.mu.Unlock()
+		if task.resultCh != nil {
+			select {
+			case task.resultCh <- testOutcome{outboundTag: task.outboundTag, history: history, cycleID: task.cycleID, priority: task.priority}:
+			case <-m.ctx.Done():
+			default:
+			}
+		}
+		return
+	}
 	state.testing = true
+	cycle := task.cycleID
 	state.mu.Unlock()
 	defer func() {
 		state.mu.Lock()
 		state.testing = false
 		state.mu.Unlock()
 	}()
-	state.mu.Lock()
-	cycle := task.cycleID
-	state.mu.Unlock()
 
 	if cycle < 10 && !state.outbound.IsReady() {
 		m.logger.Info("outbound ", task.outboundTag, " is not ready, skipping test")
@@ -559,7 +584,11 @@ func (m *OutboundMonitoring) executeTask(task *testTask) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		delay, err := m.tester(m.ctx, task.outboundTag)
+		test := m.testFn
+		if test == nil {
+			test = m.tester
+		}
+		delay, err := test(m.ctx, task.outboundTag)
 
 		outcome := testOutcome{
 			outboundTag: task.outboundTag,
@@ -716,13 +745,26 @@ func (m *OutboundMonitoring) enqueueTask(task *testTask) bool {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
+	// A probe is already running for this outbound: never launch a parallel
+	// duplicate, regardless of which queue the new task targets.
+	if state.testing {
+		return false
+	}
 	if task.priority {
 		if state.priorityQueued {
+			return false
+		}
+		// Avoid double-enqueueing the same outbound across the two queues: a
+		// normal test already pending is enough.
+		if state.queued {
 			return false
 		}
 		state.priorityQueued = true
 	} else {
 		if state.enqueuedCycle == task.cycleID {
+			return false
+		}
+		if state.priorityQueued {
 			return false
 		}
 		state.enqueuedCycle = task.cycleID
@@ -763,8 +805,25 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 	state.queued = false
 	state.priorityQueued = false
 	state.enqueuedCycle = 0
-	state.invalid = outcome.err != nil
 	state.lastURL = outcome.url
+
+	// A transient failure right after a fresh live success must not overwrite
+	// the good latency with TimeoutDelay: doing so marks the outbound invalid
+	// and makes the scheduler immediately re-probe, which reproduces the same
+	// transient timeout (observed on iPhone 16: 106ms success followed by a
+	// duplicate priority probe timing out at 5s).
+	if outcome.err != nil && !state.from_cache &&
+		state.history.Delay > 0 && state.history.Delay < TimeoutDelay &&
+		time.Since(state.history.Time) < recentLiveResultWindow {
+		state.invalid = false
+		// Keep the fresh live Delay/Time; the storage keeps the preserved delay
+		// instead of a fake TimeoutDelay entry.
+		m.history.StoreURLTestHistory(outcome.outboundTag, &state.history)
+		m.emitGroupEvent(state.groupTags)
+		return &state.history
+	}
+
+	state.invalid = outcome.err != nil
 	if (outcome.history.Delay != state.history.Delay) || state.history.IpInfo == nil || (outcome.history.IpInfo != nil) {
 		m.cacheDirty.Store(true)
 	}

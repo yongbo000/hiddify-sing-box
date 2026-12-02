@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -28,6 +29,16 @@ import (
 
 var _ adapter.DNSRouter = (*Router)(nil)
 
+const (
+	// defaultBypassAttemptTimeout bounds a single DNS attempt to a transport
+	// referenced by an opt-in `bypass_if_failed` rule, so a dying resolver
+	// cannot burn the full C.DNSTimeout before the next rule is tried.
+	defaultBypassAttemptTimeout = 4 * time.Second
+	// defaultBypassCooldown is how long a failed `bypass_if_failed` transport
+	// is skipped entirely, avoiding a repeated timeout on every query.
+	defaultBypassCooldown = 30 * time.Second
+)
+
 type Router struct {
 	ctx                   context.Context
 	logger                logger.ContextLogger
@@ -38,6 +49,12 @@ type Router struct {
 	defaultDomainStrategy C.DomainStrategy
 	dnsReverseMapping     freelru.Cache[netip.Addr, string]
 	platformInterface     adapter.PlatformInterface
+
+	bypassAttemptTimeout time.Duration
+	bypassCooldown       time.Duration
+
+	failedMu    sync.Mutex
+	failedUntil map[string]time.Time
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOptions) *Router {
@@ -48,6 +65,9 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
 		outbound:              service.FromContext[adapter.OutboundManager](ctx),
 		rules:                 make([]adapter.DNSRule, 0, len(options.Rules)),
 		defaultDomainStrategy: C.DomainStrategy(options.Strategy),
+		bypassAttemptTimeout:  defaultBypassAttemptTimeout,
+		bypassCooldown:        defaultBypassCooldown,
+		failedUntil:           make(map[string]time.Time),
 	}
 	router.client = NewClient(ClientOptions{
 		DisableCache:     options.DNSClientOptions.DisableCache,
@@ -115,6 +135,47 @@ func (r *Router) Close() error {
 		monitor.Finish()
 	}
 	return err
+}
+
+// isTransportInCooldown reports whether a `bypass_if_failed` transport failed
+// recently enough that it should be skipped without any dial attempt. Expired
+// entries are treated as healthy and lazily removed.
+func (r *Router) isTransportInCooldown(tag string, now time.Time) bool {
+	r.failedMu.Lock()
+	defer r.failedMu.Unlock()
+	until, loaded := r.failedUntil[tag]
+	if !loaded {
+		return false
+	}
+	if now.After(until) {
+		delete(r.failedUntil, tag)
+		return false
+	}
+	return true
+}
+
+// markTransportFailed puts a `bypass_if_failed` transport in cooldown.
+func (r *Router) markTransportFailed(tag string, now time.Time) {
+	r.failedMu.Lock()
+	defer r.failedMu.Unlock()
+	if r.failedUntil == nil {
+		r.failedUntil = make(map[string]time.Time)
+	}
+	r.failedUntil[tag] = now.Add(r.bypassCooldown)
+}
+
+// clearTransportFailure marks a transport healthy again after a success.
+func (r *Router) clearTransportFailure(tag string) {
+	r.failedMu.Lock()
+	defer r.failedMu.Unlock()
+	delete(r.failedUntil, tag)
+}
+
+// clearAllTransportFailures forgets every cooldown, used on network switches.
+func (r *Router) clearAllTransportFailures() {
+	r.failedMu.Lock()
+	defer r.failedMu.Unlock()
+	r.failedUntil = make(map[string]time.Time)
 }
 
 func (r *Router) matchDNS(ctx context.Context, allowFakeIP bool, ruleIndex int, isAddressQuery bool, options *adapter.DNSQueryOptions) (adapter.DNSTransport, adapter.DNSRule, int) {
@@ -284,7 +345,24 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 			if dnsOptions.Strategy == C.DomainStrategyAsIS {
 				dnsOptions.Strategy = r.defaultDomainStrategy
 			}
-			response, err = r.client.Exchange(dnsCtx, transport, message, dnsOptions, responseCheck)
+			bypassEligible := rule != nil && rule.BypassIfFailed() && ruleIndex != -1
+			if bypassEligible && r.isTransportInCooldown(transport.Tag(), time.Now()) {
+				r.logger.DebugContext(ctx, "skip ", transport.Tag(), " in cooldown for ", FormatQuestion(message.Question[0].String()))
+				continue
+			}
+			attemptCtx := dnsCtx
+			var attemptCancel context.CancelFunc
+			if bypassEligible {
+				attemptTimeout := r.bypassAttemptTimeout
+				if attemptTimeout <= 0 {
+					attemptTimeout = defaultBypassAttemptTimeout
+				}
+				attemptCtx, attemptCancel = context.WithTimeout(dnsCtx, attemptTimeout)
+			}
+			response, err = r.client.Exchange(attemptCtx, transport, message, dnsOptions, responseCheck)
+			if attemptCancel != nil {
+				attemptCancel()
+			}
 			var rejected bool
 			var bypass bool
 			if err != nil {
@@ -299,13 +377,21 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 				} else {
 					r.logger.ErrorContext(ctx, E.Cause(err, "exchange ", transport.Tag(), " failed for <empty query>"))
 				}
-				if rule != nil && rule.BypassIfFailed() && ruleIndex != -1 {
+				if bypassEligible {
+					// A rejected response means the transport answered, so it is
+					// healthy. A cancelled parent call is not the transport's fault
+					// either: only a real attempt failure starts the cooldown.
+					if !rejected && ctx.Err() == nil {
+						r.markTransportFailed(transport.Tag(), time.Now())
+					}
 					select {
 					case <-ctx.Done():
 					default:
 						bypass = true
 					}
 				}
+			} else if bypassEligible {
+				r.clearTransportFailure(transport.Tag())
 			}
 			if responseCheck != nil && rejected {
 				continue
@@ -468,6 +554,7 @@ func (r *Router) LookupReverseMapping(ip netip.Addr) (string, bool) {
 // sufficient and side-effect free.
 func (r *Router) ResetNetwork() {
 	r.client.ClearCache()
+	r.clearAllTransportFailures()
 	for _, transport := range r.transport.Transports() {
 		transport.Reset()
 	}
