@@ -6,12 +6,14 @@ import (
 	"errors"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -85,6 +87,11 @@ type OutboundMonitoring struct {
 	// in-package tests; production always leaves it nil.
 	testFn func(parent context.Context, tag string) (adapter.URLTestHistory, error)
 
+	// ipLookupFn overrides the real exit-IP lookup. It is unexported and only
+	// set by in-package tests; production always leaves it nil and falls back
+	// to FetchIPInfo.
+	ipLookupFn func(ctx context.Context, detour N.Dialer) (*adapter.IpInfo, error)
+
 	mainTicker *time.Ticker
 
 	priorityQueue chan *testTask
@@ -113,6 +120,11 @@ func (m *OutboundMonitoring) InterfaceUpdated() {
 		}
 		state.mu.Lock()
 		state.invalid = true
+		// Force the exit IP to be re-resolved after a network switch (WiFi <->
+		// 5G). The currently displayed IP is intentionally kept in
+		// state.history.IpInfo so the UI does not flicker to "unknown" while
+		// the refresh probe is running.
+		state.ipUpdatedAt = time.Time{}
 		state.mu.Unlock()
 	}
 	m.startCycleOnce()
@@ -616,6 +628,23 @@ func (m *OutboundMonitoring) executeTask(task *testTask) {
 
 }
 
+// shouldSkipIPLookup reports whether the exit-IP lookup is pointless for an
+// outbound: internal/hidden helpers, or outbounds that never carry proxied
+// traffic (direct/block/dns).
+func shouldSkipIPLookup(tag string, out adapter.Outbound) bool {
+	if strings.Contains(tag, "§hide§") {
+		return true
+	}
+	if out == nil {
+		return true
+	}
+	switch out.Type() {
+	case C.TypeDirect, C.TypeBlock, C.TypeDNS:
+		return true
+	}
+	return false
+}
+
 func (m *OutboundMonitoring) tester(parent context.Context, tag string) (adapter.URLTestHistory, error) {
 	out, ok := m.outbounds[tag]
 	if !ok {
@@ -625,7 +654,16 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string) (adapter
 	idx := m.currentLinkIndex.Load()
 
 	if skipper, ok := out.outbound.(interface{ SkipURLTest() bool }); ok && skipper.SkipURLTest() {
-		return adapter.URLTestHistory{Time: time.Now(), Delay: 1}, nil
+		his := adapter.URLTestHistory{Time: time.Now(), Delay: 1}
+		// A split-tunnel WireGuard endpoint cannot reach an Internet URL, but
+		// its own tunnel interface address is still valuable: report it instead
+		// of the "unknown IP" placeholder.
+		if localIP, ok := out.outbound.(interface{ LocalIP() string }); ok {
+			if ip := localIP.LocalIP(); ip != "" {
+				his.IpInfo = &adapter.IpInfo{IP: ip}
+			}
+		}
+		return his, nil
 	}
 
 	ctx, cancel := context.WithTimeout(parent, m.urlTestTimeout)
@@ -647,10 +685,35 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string) (adapter
 		return his, parent.Err()
 	default:
 	}
-	// External IP-geolocation lookups were removed in this slim build: after a
-	// successful latency test no outbound request is made other than the probe
-	// itself. IpInfo stays nil for all histories.
-	m.logger.Info("outbound ", tag, " , IP: -          (", his.Delay, "ms)")
+
+	out.mu.Lock()
+	needIP := out.history.IpInfo == nil ||
+		out.history.IpInfo.IP == "" ||
+		out.from_cache ||
+		out.ipUpdatedAt.IsZero() ||
+		time.Since(out.ipUpdatedAt) >= ipRefreshInterval
+	out.mu.Unlock()
+
+	if needIP && !shouldSkipIPLookup(tag, out.outbound) {
+		lookupFn := m.ipLookupFn
+		if lookupFn == nil {
+			lookupFn = FetchIPInfo
+		}
+		ipCtx, ipCancel := context.WithTimeout(parent, ipLookupTotalTimeout)
+		ipInfo, ipErr := lookupFn(ipCtx, out.outbound)
+		ipCancel()
+		if ipErr == nil && ipInfo != nil && ipInfo.IP != "" {
+			his.IpInfo = ipInfo
+			m.logger.Info("outbound ", tag, " , IP: ", ipInfo.IP, " (", his.Delay, "ms)")
+		} else {
+			// A failed lookup must never fail the latency probe: a healthy node
+			// must keep its real delay instead of being clobbered with
+			// TimeoutDelay.
+			m.logger.Debug("outbound ", tag, " IP lookup skipped/failed: ", ipErr)
+		}
+	} else {
+		m.logger.Info("outbound ", tag, " , IP: -          (", his.Delay, "ms)")
+	}
 	return his, nil
 }
 
@@ -830,8 +893,9 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 	state.history.Delay = outcome.history.Delay
 	state.history.Time = outcome.history.Time
 	state.from_cache = false
-	if outcome.history.IpInfo != nil {
+	if outcome.history.IpInfo != nil && outcome.history.IpInfo.IP != "" {
 		state.history.IpInfo = outcome.history.IpInfo
+		state.ipUpdatedAt = time.Now()
 	}
 	m.history.StoreURLTestHistory(outcome.outboundTag, &state.history)
 
@@ -1033,6 +1097,10 @@ type outboundState struct {
 	testing        bool
 	enqueuedCycle  uint64
 	from_cache     bool
+
+	// ipUpdatedAt is the last successful exit-IP refresh, used to throttle
+	// lookups to ipRefreshInterval. Guarded by mu.
+	ipUpdatedAt time.Time
 
 	history adapter.URLTestHistory
 }

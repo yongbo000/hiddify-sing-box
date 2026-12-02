@@ -46,16 +46,46 @@ type Endpoint struct {
 	fullRange      bool
 }
 
-func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WireGuardEndpointOptions) (adapter.Endpoint, error) {
-	fullRange := false
-	for _, peer := range options.Peers {
+// hasFullRangeAllowedIPs reports whether any peer covers the whole IPv4 or the
+// whole IPv6 Internet, i.e. a full-tunnel configuration. A route is considered
+// full-range when it contains a /0 prefix or both /1 halves of a family.
+func hasFullRangeAllowedIPs(peers []option.WireGuardPeer) bool {
+	var (
+		ipv4HalfLow  bool
+		ipv4HalfHigh bool
+		ipv6HalfLow  bool
+		ipv6HalfHigh bool
+	)
+	for _, peer := range peers {
 		for _, allowedIP := range peer.AllowedIPs {
-			if allowedIP.Bits() == 0 {
-				fullRange = true
-				break
+			if !allowedIP.IsValid() {
+				continue
+			}
+			addr := allowedIP.Addr().Unmap()
+			bits := allowedIP.Bits()
+			if addr.Is4() && bits == 0 {
+				return true
+			}
+			if addr.Is6() && bits == 0 {
+				return true
+			}
+			switch {
+			case addr == netip.MustParseAddr("0.0.0.0") && bits == 1:
+				ipv4HalfLow = true
+			case addr == netip.MustParseAddr("128.0.0.0") && bits == 1:
+				ipv4HalfHigh = true
+			case addr == netip.IPv6Unspecified() && bits == 1:
+				ipv6HalfLow = true
+			case addr == netip.MustParseAddr("8000::") && bits == 1:
+				ipv6HalfHigh = true
 			}
 		}
 	}
+	return (ipv4HalfLow && ipv4HalfHigh) || (ipv6HalfLow && ipv6HalfHigh)
+}
+
+func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WireGuardEndpointOptions) (adapter.Endpoint, error) {
+	fullRange := hasFullRangeAllowedIPs(options.Peers)
 	ep := &Endpoint{
 		Adapter:        endpoint.NewAdapterWithDialerOptions(C.TypeWireGuard, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
 		ctx:            ctx,
@@ -154,6 +184,12 @@ func (w *Endpoint) Start(stage adapter.StartStage) error {
 		if err := w.endpoint.Start(true); err != nil {
 			return err
 		}
+		if !w.fullRange {
+			// A split-tunnel endpoint can never pass the Internet readiness
+			// probe below; mark it ready immediately so OutboundMonitoring does
+			// not sit through a 3s "not ready" retry before its first test.
+			w.started.Store(true)
+		}
 		go w.readyChecker()
 		return nil
 	}
@@ -164,6 +200,9 @@ func (w *Endpoint) readyChecker() {
 		// With a restricted AllowedIPs set (split tunnel), probing https://1.1.1.1
 		// through the tunnel can never succeed; mark the endpoint ready directly.
 		w.started.Store(true)
+		if monitor := monitoring.Get(w.ctx); monitor != nil {
+			monitor.TestNow(w.Tag())
+		}
 		return
 	}
 
@@ -183,11 +222,36 @@ func (w *Endpoint) readyChecker() {
 			// case <-time.After(time.Second):
 			// }
 			w.started.Store(true)
-			monitoring.Get(w.ctx).TestNow(w.Tag())
+			if monitor := monitoring.Get(w.ctx); monitor != nil {
+				monitor.TestNow(w.Tag())
+			}
 			return
 		}
 	}
 
+}
+
+// LocalIP returns the endpoint's own tunnel interface address, preferring
+// IPv4. Split-tunnel endpoints cannot reach an Internet IP echo service, so
+// this is what the UI shows as their "exit" address.
+func (w *Endpoint) LocalIP() string {
+	var ipv6 string
+	for _, prefix := range w.localAddresses {
+		if !prefix.IsValid() {
+			continue
+		}
+		addr := prefix.Addr().Unmap()
+		if !addr.IsValid() {
+			continue
+		}
+		if addr.Is4() {
+			return addr.String()
+		}
+		if ipv6 == "" {
+			ipv6 = addr.String()
+		}
+	}
+	return ipv6
 }
 func (w *Endpoint) IsReady() bool {
 	return w.started.Load()
