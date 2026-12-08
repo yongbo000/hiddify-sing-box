@@ -125,31 +125,46 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
 	}
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
-		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return h.client.DialEarlyConn(conn, destination)
+		earlyConn, err := h.client.DialEarlyConn(conn, destination)
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return earlyConn, nil
 	case N.NetworkUDP:
-		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 		if h.xudp {
-			return h.client.DialEarlyXUDPPacketConn(conn, destination)
+			earlyConn, err := h.client.DialEarlyXUDPPacketConn(conn, destination)
+			if err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return earlyConn, nil
 		} else if h.packetAddr {
 			if destination.IsFqdn() {
+				_ = conn.Close()
 				return nil, E.New("packetaddr: domain destination is not supported")
 			}
 			packetConn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
 			if err != nil {
+				_ = conn.Close()
 				return nil, err
 			}
 			return bufio.NewBindPacketConn(packetaddr.NewConn(packetConn, destination), destination), nil
 		} else {
-			return h.client.DialEarlyPacketConn(conn, destination)
+			earlyConn, err := h.client.DialEarlyPacketConn(conn, destination)
+			if err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return earlyConn, nil
 		}
 	default:
+		_ = conn.Close()
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 }
 
 func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
@@ -159,18 +174,30 @@ func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
 		return nil, err
 	}
 	if h.xudp {
-		return h.client.DialEarlyXUDPPacketConn(conn, destination)
-	} else if h.packetAddr {
-		if destination.IsFqdn() {
-			return nil, E.New("packetaddr: domain destination is not supported")
-		}
-		conn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
+		earlyConn, err := h.client.DialEarlyXUDPPacketConn(conn, destination)
 		if err != nil {
+			_ = conn.Close()
 			return nil, err
 		}
-		return packetaddr.NewConn(conn, destination), nil
+		return earlyConn, nil
+	} else if h.packetAddr {
+		if destination.IsFqdn() {
+			_ = conn.Close()
+			return nil, E.New("packetaddr: domain destination is not supported")
+		}
+		packetConn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return packetaddr.NewConn(packetConn, destination), nil
 	} else {
-		return h.client.DialEarlyPacketConn(conn, destination)
+		earlyConn, err := h.client.DialEarlyPacketConn(conn, destination)
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return earlyConn, nil
 	}
 }
 

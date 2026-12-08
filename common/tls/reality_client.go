@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -42,12 +43,32 @@ import (
 	"golang.org/x/net/http2"
 )
 
-var _ ConfigCompat = (*RealityClientConfig)(nil)
+var (
+	_ ConfigCompat = (*RealityClientConfig)(nil)
+
+	peerCertsOffsetOnce sync.Once
+	peerCertsOffset     uintptr
+	peerCertsOffsetOK   bool
+
+	// Bound concurrent Reality fallback decoy fetches so verification failures
+	// or active probes cannot spawn unbounded HTTP/2 goroutines on iOS.
+	realityFallbackSem = make(chan struct{}, 4)
+)
+
+func getPeerCertificatesOffset(conn *utls.Conn) (uintptr, bool) {
+	peerCertsOffsetOnce.Do(func() {
+		if field, ok := reflect.TypeOf(conn).Elem().FieldByName("peerCertificates"); ok {
+			peerCertsOffset = field.Offset
+			peerCertsOffsetOK = true
+		}
+	})
+	return peerCertsOffset, peerCertsOffsetOK
+}
 
 type RealityClientConfig struct {
 	ctx       context.Context
 	uClient   *UTLSClientConfig
-	publicKey []byte
+	publicKey *ecdh.PublicKey
 	shortID   [8]byte
 }
 
@@ -61,12 +82,16 @@ func NewRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 		return nil, err
 	}
 
-	publicKey, err := base64.RawURLEncoding.DecodeString(options.Reality.PublicKey)
+	publicKeyBytes, err := base64.RawURLEncoding.DecodeString(options.Reality.PublicKey)
 	if err != nil {
 		return nil, E.Cause(err, "decode public_key")
 	}
-	if len(publicKey) != 32 {
+	if len(publicKeyBytes) != 32 {
 		return nil, E.New("invalid public_key")
+	}
+	publicKey, err := ecdh.X25519().NewPublicKey(publicKeyBytes)
+	if err != nil {
+		return nil, E.Cause(err, "parse public_key")
 	}
 	var shortID [8]byte
 	decodedLen, err := hex.Decode(shortID[:], []byte(options.Reality.ShortID))
@@ -124,35 +149,26 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	uConfig.InsecureSkipVerify = true
 	uConfig.SessionTicketsDisabled = true
 	uConfig.VerifyPeerCertificate = verifier.VerifyPeerCertificate
-	uConn := utls.UClient(conn, uConfig, e.uClient.id)
-	verifier.UConn = uConn
-	err := uConn.BuildHandshakeState()
-	if err != nil {
-		return nil, err
-	}
-	for _, extension := range uConn.Extensions {
-		if ce, ok := extension.(*utls.SupportedCurvesExtension); ok {
-			ce.Curves = common.Filter(ce.Curves, func(curveID utls.CurveID) bool {
-				return curveID != utls.X25519MLKEM768
-			})
+	var uConn *utls.UConn
+	if spec, specErr := utls.UTLSIdToSpec(e.uClient.id); specErr == nil {
+		filterRealityExtensions(spec.Extensions, uConfig.NextProtos)
+		uConn = utls.UClient(conn, uConfig, utls.HelloCustom)
+		verifier.UConn = uConn
+		if err := uConn.ApplyPreset(&spec); err != nil {
+			return nil, err
 		}
-		if ks, ok := extension.(*utls.KeyShareExtension); ok {
-			ks.KeyShares = common.Filter(ks.KeyShares, func(share utls.KeyShare) bool {
-				return share.Group != utls.X25519MLKEM768
-			})
+		if err := uConn.BuildHandshakeState(); err != nil {
+			return nil, err
 		}
-	}
-	err = uConn.BuildHandshakeState()
-	if err != nil {
-		return nil, err
-	}
-
-	if len(uConfig.NextProtos) > 0 {
-		for _, extension := range uConn.Extensions {
-			if alpnExtension, isALPN := extension.(*utls.ALPNExtension); isALPN {
-				alpnExtension.AlpnProtocols = uConfig.NextProtos
-				break
-			}
+	} else {
+		uConn = utls.UClient(conn, uConfig, e.uClient.id)
+		verifier.UConn = uConn
+		if err := uConn.BuildHandshakeState(); err != nil {
+			return nil, err
+		}
+		filterRealityExtensions(uConn.Extensions, uConfig.NextProtos)
+		if err := uConn.BuildHandshakeState(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -176,10 +192,6 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	if debug.Enabled {
 		fmt.Printf("REALITY hello.sessionId[:16]: %v\n", hello.SessionId[:16])
 	}
-	publicKey, err := ecdh.X25519().NewPublicKey(e.publicKey)
-	if err != nil {
-		return nil, err
-	}
 	keyShareKeys := uConn.HandshakeState.State13.KeyShareKeys
 	if keyShareKeys == nil {
 		return nil, E.New("nil KeyShareKeys")
@@ -188,7 +200,7 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	if ecdheKey == nil {
 		return nil, E.New("nil ecdheKey")
 	}
-	authKey, err := ecdheKey.ECDH(publicKey)
+	authKey, err := ecdheKey.ECDH(e.publicKey)
 	if err != nil {
 		return nil, err
 	}
@@ -219,15 +231,47 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	}
 
 	if !verifier.verified {
-		go realityClientFallback(e.ctx, uConn, e.uClient.ServerName(), e.uClient.id)
+		select {
+		case realityFallbackSem <- struct{}{}:
+			go func() {
+				defer func() { <-realityFallbackSem }()
+				realityClientFallback(e.ctx, uConn, e.uClient.ServerName(), e.uClient.id)
+			}()
+		default:
+			_ = uConn.Close()
+		}
 		return nil, E.New("reality verification failed")
 	}
 
 	return &realityClientConnWrapper{uConn}, nil
 }
 
+func filterRealityExtensions(extensions []utls.TLSExtension, nextProtos []string) {
+	for _, extension := range extensions {
+		switch ext := extension.(type) {
+		case *utls.SupportedCurvesExtension:
+			ext.Curves = common.Filter(ext.Curves, func(curveID utls.CurveID) bool {
+				return curveID != utls.X25519MLKEM768
+			})
+		case *utls.KeyShareExtension:
+			ext.KeyShares = common.Filter(ext.KeyShares, func(share utls.KeyShare) bool {
+				return share.Group != utls.X25519MLKEM768
+			})
+		case *utls.ALPNExtension:
+			if len(nextProtos) > 0 {
+				ext.AlpnProtocols = nextProtos
+			}
+		}
+	}
+}
+
 func realityClientFallback(ctx context.Context, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
 	defer uConn.Close()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+	defer cancel()
 	client := &http.Client{
 		Timeout: C.TCPTimeout,
 		Transport: &http2.Transport{
@@ -240,7 +284,10 @@ func realityClientFallback(ctx context.Context, uConn net.Conn, serverName strin
 			},
 		},
 	}
-	request, _ := http.NewRequest("GET", "https://"+serverName, nil)
+	request, err := http.NewRequestWithContext(reqCtx, "GET", "https://"+serverName, nil)
+	if err != nil {
+		return
+	}
 	request.Header.Set("User-Agent", fingerprint.Client)
 	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", mRand.Intn(32)+30)})
 	response, err := client.Do(request)
@@ -268,8 +315,14 @@ type realityVerifier struct {
 }
 
 func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-	p, _ := reflect.TypeOf(c.Conn).Elem().FieldByName("peerCertificates")
-	certs := *(*([]*x509.Certificate))(unsafe.Pointer(uintptr(unsafe.Pointer(c.Conn)) + p.Offset))
+	offset, ok := getPeerCertificatesOffset(c.Conn)
+	if !ok {
+		return E.New("missing peerCertificates field")
+	}
+	certs := *(*([]*x509.Certificate))(unsafe.Pointer(uintptr(unsafe.Pointer(c.Conn)) + offset))
+	if len(certs) == 0 {
+		return E.New("empty peer certificates")
+	}
 	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok {
 		h := hmac.New(sha512.New, c.authKey)
 		h.Write(pub)

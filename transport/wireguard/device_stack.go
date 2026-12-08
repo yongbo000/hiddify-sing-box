@@ -23,7 +23,6 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/ping"
-	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -34,28 +33,26 @@ import (
 var _ NatDevice = (*stackDevice)(nil)
 
 type stackDevice struct {
-	ctx            context.Context
-	logger         log.ContextLogger
-	stack          *stack.Stack
-	mtu            uint32
-	events         chan wgTun.Event
-	outbound       chan *stack.PacketBuffer
-	packetOutbound chan *buf.Buffer
-	done           chan struct{}
-	dispatcher     stack.NetworkDispatcher
-	inet4Address   netip.Addr
-	inet6Address   netip.Addr
+	ctx          context.Context
+	logger       log.ContextLogger
+	stack        *stack.Stack
+	mtu          uint32
+	events       chan wgTun.Event
+	outbound     chan *stack.PacketBuffer
+	done         chan struct{}
+	dispatcher   stack.NetworkDispatcher
+	inet4Address netip.Addr
+	inet6Address netip.Addr
 }
 
 func newStackDevice(options DeviceOptions) (*stackDevice, error) {
 	tunDevice := &stackDevice{
-		ctx:            options.Context,
-		logger:         options.Logger,
-		mtu:            options.MTU,
-		events:         make(chan wgTun.Event, 1),
-		outbound:       make(chan *stack.PacketBuffer, 256),
-		packetOutbound: make(chan *buf.Buffer, 256),
-		done:           make(chan struct{}),
+		ctx:      options.Context,
+		logger:   options.Logger,
+		mtu:      options.MTU,
+		events:   make(chan wgTun.Event, 1),
+		outbound: make(chan *stack.PacketBuffer, 256),
+		done:     make(chan struct{}),
 	}
 	ipStack, err := tun.NewGVisorStackWithOptions((*wireEndpoint)(tunDevice), stack.NICOptions{}, true)
 	if err != nil {
@@ -186,28 +183,42 @@ func (w *stackDevice) File() *os.File {
 }
 
 func (w *stackDevice) Read(bufs [][]byte, sizes []int, offset int) (count int, err error) {
+	if len(bufs) == 0 {
+		return 0, nil
+	}
 	select {
 	case packet, ok := <-w.outbound:
 		if !ok {
 			return 0, os.ErrClosed
 		}
-		defer packet.DecRef()
 		var copyN int
-		/*rangeIterate(packet.Data().AsRange(), func(view *buffer.View) {
-			copyN += copy(bufs[0][offset+copyN:], view.AsSlice())
-		})*/
 		for _, view := range packet.AsSlices() {
 			copyN += copy(bufs[0][offset+copyN:], view)
 		}
+		packet.DecRef()
 		sizes[0] = copyN
-		return 1, nil
-	case packet := <-w.packetOutbound:
-		defer packet.Release()
-		sizes[0] = copy(bufs[0][offset:], packet.Bytes())
-		return 1, nil
+		count = 1
 	case <-w.done:
 		return 0, os.ErrClosed
 	}
+	for count < len(bufs) {
+		select {
+		case packet, ok := <-w.outbound:
+			if !ok {
+				return count, nil
+			}
+			var copyN int
+			for _, view := range packet.AsSlices() {
+				copyN += copy(bufs[count][offset+copyN:], view)
+			}
+			packet.DecRef()
+			sizes[count] = copyN
+			count++
+		default:
+			return count, nil
+		}
+	}
+	return count, nil
 }
 
 func (w *stackDevice) Write(bufs [][]byte, offset int) (count int, err error) {
@@ -261,7 +272,7 @@ func (w *stackDevice) Close() error {
 }
 
 func (w *stackDevice) BatchSize() int {
-	return 1
+	return 32
 }
 
 func (w *stackDevice) CreateDestination(metadata adapter.InboundContext, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
@@ -334,6 +345,7 @@ func (ep *wireEndpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Er
 		packetBuffer.IncRef()
 		select {
 		case <-ep.done:
+			packetBuffer.DecRef()
 			return 0, &tcpip.ErrClosedForSend{}
 		case ep.outbound <- packetBuffer:
 		}

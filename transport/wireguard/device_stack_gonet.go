@@ -36,6 +36,7 @@ func DialTCPWithBind(ctx context.Context, s *stack.Stack, localAddr, remoteAddr 
 
 	select {
 	case <-ctx.Done():
+		ep.Close()
 		return nil, ctx.Err()
 	default:
 	}
@@ -43,6 +44,7 @@ func DialTCPWithBind(ctx context.Context, s *stack.Stack, localAddr, remoteAddr 
 	// Bind before connect if requested.
 	if localAddr != (tcpip.FullAddress{}) {
 		if err = ep.Bind(localAddr); err != nil {
+			ep.Close()
 			return nil, fmt.Errorf("ep.Bind(%+v) = %s", localAddr, err)
 		}
 	}
@@ -68,11 +70,11 @@ func DialTCPWithBind(ctx context.Context, s *stack.Stack, localAddr, remoteAddr 
 		}
 	}
 
-	// sing-box added: set keepalive
+	// sing-box added: set keepalive (90s idle / 30s interval avoids 15s radio wakeups on mobile)
 	ep.SocketOptions().SetKeepAlive(true)
-	keepAliveIdle := tcpip.KeepaliveIdleOption(15 * time.Second)
+	keepAliveIdle := tcpip.KeepaliveIdleOption(90 * time.Second)
 	ep.SetSockOpt(&keepAliveIdle)
-	keepAliveInterval := tcpip.KeepaliveIntervalOption(15 * time.Second)
+	keepAliveInterval := tcpip.KeepaliveIntervalOption(30 * time.Second)
 	ep.SetSockOpt(&keepAliveInterval)
 
 	return gonet.NewTCPConn(&wq, ep), nil

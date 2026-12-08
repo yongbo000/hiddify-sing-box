@@ -206,21 +206,22 @@ func (w *Endpoint) readyChecker() {
 		return
 	}
 
+	probeURLs := []string{"https://1.1.1.1", "https://www.gstatic.com/generate_204"}
 	for i := 0; i < 30; i++ {
-		select {
-		case <-w.ctx.Done():
-			return
-		case <-time.After(time.Second):
+		if i > 0 {
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-w.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 		ctx, cancel := context.WithTimeout(w.ctx, time.Second*5)
-		res, err := urltest.URLTest(ctx, "https://1.1.1.1", w)
+		probeURL := probeURLs[i%len(probeURLs)]
+		res, err := urltest.URLTest(ctx, probeURL, w)
 		cancel()
 		if res > 0 && res < 20000 && err == nil {
-			// select {
-			// case <-w.ctx.Done():
-			// 	return
-			// case <-time.After(time.Second):
-			// }
 			w.started.Store(true)
 			if monitor := monitoring.Get(w.ctx); monitor != nil {
 				monitor.TestNow(w.Tag())

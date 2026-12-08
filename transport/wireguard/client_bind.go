@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -27,9 +28,10 @@ type ClientBind struct {
 	bindCtx             context.Context
 	bindDone            context.CancelFunc
 	dialer              N.Dialer
+	reservedAccess      sync.RWMutex
 	reservedForEndpoint map[netip.AddrPort][3]uint8
 	connAccess          sync.Mutex
-	conn                *wireConn
+	conn                atomic.Pointer[wireConn]
 	done                chan struct{}
 	isConnect           bool
 	connectAddr         netip.AddrPort
@@ -51,7 +53,7 @@ func NewClientBind(ctx context.Context, logger logger.Logger, dialer N.Dialer, i
 }
 
 func (c *ClientBind) connect() (*wireConn, error) {
-	serverConn := c.conn
+	serverConn := c.conn.Load()
 	if serverConn != nil {
 		select {
 		case <-serverConn.done:
@@ -67,7 +69,7 @@ func (c *ClientBind) connect() (*wireConn, error) {
 		return nil, net.ErrClosed
 	default:
 	}
-	serverConn = c.conn
+	serverConn = c.conn.Load()
 	if serverConn != nil {
 		select {
 		case <-serverConn.done:
@@ -76,6 +78,7 @@ func (c *ClientBind) connect() (*wireConn, error) {
 			return serverConn, nil
 		}
 	}
+	var nextConn *wireConn
 	if c.isConnect {
 		// c.connAccess is already held for the whole critical section.
 		connectAddr := c.connectAddr
@@ -83,7 +86,7 @@ func (c *ClientBind) connect() (*wireConn, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.conn = &wireConn{
+		nextConn = &wireConn{
 			PacketConn: bufio.NewUnbindPacketConn(udpConn),
 			done:       make(chan struct{}),
 		}
@@ -92,12 +95,13 @@ func (c *ClientBind) connect() (*wireConn, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.conn = &wireConn{
+		nextConn = &wireConn{
 			PacketConn: bufio.NewPacketConn(udpConn),
 			done:       make(chan struct{}),
 		}
 	}
-	return c.conn, nil
+	c.conn.Store(nextConn)
+	return nextConn, nil
 }
 
 func (c *ClientBind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
@@ -122,7 +126,9 @@ func (c *ClientBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint)
 		}
 		c.logger.Error(E.Cause(err, "connect to server"))
 		err = nil
-		c.pauseManager.WaitActive()
+		if c.pauseManager != nil {
+			c.pauseManager.WaitActive()
+		}
 		time.Sleep(time.Second)
 		return
 	}
@@ -158,7 +164,9 @@ func (c *ClientBind) Close() error {
 	}
 	c.connAccess.Lock()
 	defer c.connAccess.Unlock()
-	common.Close(common.PtrOrNil(c.conn))
+	if old := c.conn.Swap(nil); old != nil {
+		_ = old.Close()
+	}
 	return nil
 }
 
@@ -168,9 +176,8 @@ func (c *ClientBind) UpdateConnectAddr(addr netip.AddrPort) {
 	c.connAccess.Lock()
 	if c.connectAddr != addr {
 		c.connectAddr = addr
-		if c.conn != nil {
-			_ = c.conn.Close()
-			c.conn = nil
+		if old := c.conn.Swap(nil); old != nil {
+			_ = old.Close()
 		}
 	}
 	c.connAccess.Unlock()
@@ -183,7 +190,9 @@ func (c *ClientBind) SetMark(mark uint32) error {
 func (c *ClientBind) SendWithoutModify(bufs [][]byte, ep conn.Endpoint, offset int) error {
 	udpConn, err := c.connect()
 	if err != nil {
-		c.pauseManager.WaitActive()
+		if c.pauseManager != nil {
+			c.pauseManager.WaitActive()
+		}
 		time.Sleep(time.Second)
 		return err
 	}
@@ -191,13 +200,6 @@ func (c *ClientBind) SendWithoutModify(bufs [][]byte, ep conn.Endpoint, offset i
 	for _, buf := range bufs {
 		if offset > 0 {
 			buf = buf[offset:]
-		}
-		if false && len(buf) > 3 { //do not modify to reserved
-			reserved, loaded := c.reservedForEndpoint[destination]
-			if !loaded {
-				reserved = c.reserved
-			}
-			copy(buf[1:4], reserved[:])
 		}
 		_, err = udpConn.WriteToUDPAddrPort(buf, destination)
 		if err != nil {
@@ -210,20 +212,24 @@ func (c *ClientBind) SendWithoutModify(bufs [][]byte, ep conn.Endpoint, offset i
 func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
 	udpConn, err := c.connect()
 	if err != nil {
-		c.pauseManager.WaitActive()
+		if c.pauseManager != nil {
+			c.pauseManager.WaitActive()
+		}
 		time.Sleep(time.Second)
 		return err
 	}
 	destination := netip.AddrPort(ep.(remoteEndpoint))
+	c.reservedAccess.RLock()
+	reserved, loaded := c.reservedForEndpoint[destination]
+	c.reservedAccess.RUnlock()
+	if !loaded {
+		reserved = c.reserved
+	}
 	for _, buf := range bufs {
 		if offset > 0 {
 			buf = buf[offset:]
 		}
 		if len(buf) > 3 {
-			reserved, loaded := c.reservedForEndpoint[destination]
-			if !loaded {
-				reserved = c.reserved
-			}
 			copy(buf[1:4], reserved[:])
 		}
 		_, err = udpConn.WriteToUDPAddrPort(buf, destination)
@@ -248,7 +254,9 @@ func (c *ClientBind) BatchSize() int {
 }
 
 func (c *ClientBind) SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte) {
+	c.reservedAccess.Lock()
 	c.reservedForEndpoint[destination] = reserved
+	c.reservedAccess.Unlock()
 }
 
 type wireConn struct {

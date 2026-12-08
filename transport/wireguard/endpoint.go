@@ -17,6 +17,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
+	C "github.com/sagernet/sing-box/constant"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -44,6 +45,7 @@ type Endpoint struct {
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
 	closed         bool
+	closeCh        chan struct{}
 	resolving      atomic.Bool
 }
 
@@ -108,6 +110,9 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 	if options.MTU == 0 {
 		options.MTU = 1408
 	}
+	if C.IsIos && options.Workers == 0 {
+		options.Workers = 2
+	}
 	deviceOptions := DeviceOptions{
 		Context:        options.Context,
 		Logger:         options.Logger,
@@ -135,6 +140,7 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 		allowedAddress: allowedAddresses,
 		tunDevice:      tunDevice,
 		natDevice:      natDevice,
+		closeCh:        make(chan struct{}),
 	}, nil
 }
 
@@ -251,6 +257,9 @@ func (e *Endpoint) Close() error {
 		return nil
 	}
 	e.closed = true
+	if e.closeCh != nil {
+		close(e.closeCh)
+	}
 	dev := e.device
 	e.device = nil
 	e.allowedIPs = nil
@@ -339,10 +348,31 @@ func (e *Endpoint) InterfaceUpdated() {
 }
 
 func (e *Endpoint) resolvePeers() {
+	retryDelays := []time.Duration{0, time.Second, 3 * time.Second, 8 * time.Second}
+	for _, delay := range retryDelays {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-e.closeCh:
+				timer.Stop()
+				return
+			case <-e.options.Context.Done():
+				timer.Stop()
+				return
+			}
+		}
+		if e.resolvePeersOnce() {
+			return
+		}
+	}
+}
+
+func (e *Endpoint) resolvePeersOnce() bool {
 	e.access.Lock()
 	if e.closed || e.device == nil {
 		e.access.Unlock()
-		return
+		return true
 	}
 	dev := e.device
 	peers := make([]peerConfig, len(e.peers))
@@ -351,15 +381,18 @@ func (e *Endpoint) resolvePeers() {
 	type peerUpdate struct {
 		index    int
 		endpoint netip.AddrPort
+		reserved [3]uint8
 		ipc      string
 	}
 	var updates []peerUpdate
+	allResolved := true
 	for peerIndex, peer := range peers {
 		if !peer.destination.IsFqdn() {
 			continue
 		}
 		resolvedAddress, err := e.options.ResolvePeer(peer.destination.Fqdn)
 		if err != nil {
+			allResolved = false
 			e.options.Logger.Warn("wireguard resolve peer ", peer.destination, ": ", err)
 			continue
 		}
@@ -370,6 +403,7 @@ func (e *Endpoint) resolvePeers() {
 		updates = append(updates, peerUpdate{
 			index:    peerIndex,
 			endpoint: newEndpoint,
+			reserved: peer.reserved,
 			// update_only guarantees a resolution race can never create a
 			// duplicate peer, and sending only endpoint keeps the configured
 			// allowed_ips / preshared_key / keepalive intact.
@@ -377,12 +411,12 @@ func (e *Endpoint) resolvePeers() {
 		})
 	}
 	if len(updates) == 0 {
-		return
+		return allResolved
 	}
 	e.access.Lock()
 	if e.closed || e.device == nil || e.device != dev {
 		e.access.Unlock()
-		return
+		return true
 	}
 	for _, update := range updates {
 		e.peers[update.index].endpoint = update.endpoint
@@ -395,12 +429,16 @@ func (e *Endpoint) resolvePeers() {
 		}
 	}
 	for _, update := range updates {
+		if update.reserved != [3]uint8{} {
+			dev.Bind().SetReservedForEndpoint(update.endpoint, update.reserved)
+		}
 		if err := dev.IpcSet(update.ipc); err != nil {
 			e.options.Logger.Warn("wireguard update peer endpoint: ", err)
 			continue
 		}
 	}
 	dev.SendKeepalivesToPeersWithCurrentKeypair()
+	return allResolved
 }
 
 type peerConfig struct {

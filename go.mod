@@ -23,7 +23,7 @@ require (
 	github.com/sagernet/gomobile v0.1.11
 	github.com/sagernet/gvisor v0.0.0-20250811.0-sing-box-mod.1
 	github.com/sagernet/sing v0.8.0-beta.11
-	github.com/sagernet/sing-tun v0.8.0-beta.13
+	github.com/sagernet/sing-tun v0.8.0-beta.17
 	github.com/sagernet/sing-vmess v0.2.8-0.20250909125414-3aed155119a1
 	github.com/sagernet/wireguard-go v0.0.2-beta.1.0.20250917110311-16510ac47288
 	github.com/spf13/cobra v1.10.2
@@ -93,6 +93,8 @@ require (
 )
 
 // replace github.com/sagernet/wireguard-go => github.com/hiddify/wireguard-go v0.0.0-20260207195137-b12022450359
+replace github.com/sagernet/sing-tun => ./replace/sing-tun
+
 replace github.com/sagernet/sing-vmess => ./replace/sing-vmess
 
 replace github.com/sagernet/wireguard-go => ./replace/wireguard-go
