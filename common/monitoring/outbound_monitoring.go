@@ -570,7 +570,9 @@ func (m *OutboundMonitoring) executeTask(task *testTask) {
 		return
 	}
 	state.testing = true
-	cycle := task.cycleID
+	state.queued = false
+	state.priorityQueued = false
+	state.enqueuedCycle = 0
 	state.mu.Unlock()
 	defer func() {
 		state.mu.Lock()
@@ -578,19 +580,38 @@ func (m *OutboundMonitoring) executeTask(task *testTask) {
 		state.mu.Unlock()
 	}()
 
-	if cycle < 10 && !state.outbound.IsReady() {
+	if !state.outbound.IsReady() {
 		m.logger.Info("outbound ", task.outboundTag, " is not ready, skipping test")
-		go func() {
+		if task.resultCh != nil {
 			select {
+			case task.resultCh <- testOutcome{
+				outboundTag: task.outboundTag,
+				err:         errors.New("outbound not ready"),
+				cycleID:     task.cycleID,
+				priority:    task.priority,
+			}:
 			case <-m.ctx.Done():
-				return
-			case <-time.After(3 * time.Second):
+			default:
 			}
-			state.mu.Lock()
-			task.cycleID++
-			state.mu.Unlock()
-			m.enqueueTask(task)
-		}()
+		}
+		if task.notReadyRetries < 3 {
+			retryTask := &testTask{
+				outboundTag:     task.outboundTag,
+				cycleID:         task.cycleID,
+				priority:        task.priority,
+				notReadyRetries: task.notReadyRetries + 1,
+			}
+			go func() {
+				timer := time.NewTimer(3 * time.Second)
+				select {
+				case <-m.ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				m.enqueueTask(retryTask)
+			}()
+		}
 		return
 	}
 	done := make(chan struct{})
@@ -780,10 +801,29 @@ func (m *OutboundMonitoring) runStage(cycleID uint64, tags []string) []testOutco
 	}
 
 	results := make([]testOutcome, 0, expected)
+	if expected == 0 {
+		return results
+	}
+
+	perTest := m.urlTestTimeout
+	if perTest <= 0 {
+		perTest = defaultURLTestTimeout
+	}
+	stageTimeout := perTest * time.Duration(expected+1)
+	if stageTimeout < 30*time.Second {
+		stageTimeout = 30 * time.Second
+	} else if stageTimeout > 2*time.Minute {
+		stageTimeout = 2 * time.Minute
+	}
+	stageTimer := time.NewTimer(stageTimeout)
+	defer stageTimer.Stop()
 
 	for expected > 0 {
 		select {
 		case <-m.ctx.Done():
+			return results
+		case <-stageTimer.C:
+			m.logger.Warn("monitoring stage timed out with ", expected, " pending outcomes")
 			return results
 		case r := <-resultCh:
 			results = append(results, r)
@@ -838,6 +878,7 @@ func (m *OutboundMonitoring) enqueueTask(task *testTask) bool {
 		case m.priorityQueue <- task:
 			return true
 		default:
+			state.priorityQueued = false
 			return false
 		}
 
@@ -846,6 +887,8 @@ func (m *OutboundMonitoring) enqueueTask(task *testTask) bool {
 		case m.normalQueue <- task:
 			return true
 		default:
+			state.queued = false
+			state.enqueuedCycle = 0
 			return false
 		}
 	}
@@ -1067,10 +1110,11 @@ func (m *OutboundMonitoring) getState(tag string) *outboundState {
 }
 
 type testTask struct {
-	outboundTag string
-	cycleID     uint64
-	priority    bool
-	resultCh    chan<- testOutcome
+	outboundTag     string
+	cycleID         uint64
+	priority        bool
+	notReadyRetries int
+	resultCh        chan<- testOutcome
 }
 
 type testOutcome struct {

@@ -10,6 +10,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
+	"github.com/sagernet/sing-box/common/monitoring"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -207,7 +208,9 @@ type URLTestGroup struct {
 	access                       sync.Mutex
 	ticker                       *time.Ticker
 	close                        chan struct{}
+	closeOnce                    sync.Once
 	started                      bool
+	monitorDriven                bool
 	lastActive                   common.TypedValue[time.Time]
 }
 
@@ -251,9 +254,39 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 
 func (g *URLTestGroup) PostStart() {
 	g.access.Lock()
-	defer g.access.Unlock()
 	g.started = true
 	g.lastActive.Store(time.Now())
+	monitor := monitoring.Get(g.ctx)
+	if monitor != nil {
+		g.monitorDriven = true
+	}
+	g.access.Unlock()
+
+	if monitor != nil {
+		// Consolidate periodic probing into OutboundMonitoring: avoid launching
+		// a duplicate URLTest sweep while keeping lowest-latency selection synced
+		// to shared HistoryStorage updates.
+		g.performUpdateCheck()
+		if ch, err := monitor.SubscribeGroup(""); err == nil {
+			go func() {
+				defer monitor.UnsubscribeGroup("", ch)
+				for {
+					select {
+					case <-g.close:
+						return
+					case <-g.ctx.Done():
+						return
+					case _, ok := <-ch:
+						if !ok {
+							return
+						}
+						g.performUpdateCheck()
+					}
+				}
+			}()
+		}
+		return
+	}
 	go g.CheckOutbounds(false)
 }
 
@@ -263,6 +296,10 @@ func (g *URLTestGroup) Touch() {
 	}
 	g.access.Lock()
 	defer g.access.Unlock()
+	if g.monitorDriven {
+		g.lastActive.Store(time.Now())
+		return
+	}
 	if g.ticker != nil {
 		g.lastActive.Store(time.Now())
 		return
@@ -275,12 +312,16 @@ func (g *URLTestGroup) Touch() {
 func (g *URLTestGroup) Close() error {
 	g.access.Lock()
 	defer g.access.Unlock()
+	g.closeOnce.Do(func() {
+		close(g.close)
+	})
 	if g.ticker == nil {
 		return nil
 	}
 	g.ticker.Stop()
 	g.pause.UnregisterCallback(g.pauseCallback)
-	close(g.close)
+	g.ticker = nil
+	g.pauseCallback = nil
 	return nil
 }
 

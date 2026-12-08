@@ -456,3 +456,42 @@ func TestApplyResultOverwritesStaleHistory(t *testing.T) {
 		t.Fatalf("stored history = %+v, want delay %d", stored, TimeoutDelay)
 	}
 }
+
+func TestEnqueueTaskRollsBackStateWhenQueueFull(t *testing.T) {
+	const tag = "outbound-1"
+	m := newTestMonitoring(t, tag)
+	m.priorityQueue = make(chan *testTask) // unbuffered, always full
+	m.normalQueue = make(chan *testTask)
+
+	if m.enqueueTask(&testTask{outboundTag: tag, cycleID: 1, priority: true}) {
+		t.Fatal("expected priority enqueue on full queue to fail")
+	}
+	if m.enqueueTask(&testTask{outboundTag: tag, cycleID: 1, priority: false}) {
+		t.Fatal("expected normal enqueue on full queue to fail")
+	}
+	state := m.outbounds[tag]
+	state.mu.Lock()
+	queued, prioQueued, cycle := state.queued, state.priorityQueued, state.enqueuedCycle
+	state.mu.Unlock()
+	if queued || prioQueued || cycle != 0 {
+		t.Fatalf("failed enqueue left dirty flags queued=%v prio=%v cycle=%d", queued, prioQueued, cycle)
+	}
+}
+
+func TestExecuteTaskNotReadyDoesNotStrandRunStage(t *testing.T) {
+	const tag = "not-ready"
+	m := newTestMonitoring(t, tag)
+	m.outbounds[tag].outbound.(*fakeOutbound).ready.Store(false)
+
+	resultCh := make(chan testOutcome, 1)
+	m.executeTask(&testTask{outboundTag: tag, cycleID: 1, resultCh: resultCh})
+
+	select {
+	case outcome := <-resultCh:
+		if outcome.err == nil {
+			t.Fatal("expected non-nil error for not-ready outbound")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("not-ready executeTask did not report outcome to resultCh")
+	}
+}
