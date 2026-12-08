@@ -43,7 +43,7 @@ type Client struct {
 	cache              freelru.Cache[dns.Question, *dns.Msg]
 	cacheLock          compatible.Map[dns.Question, chan struct{}]
 	transportCache     freelru.Cache[transportCacheKey, *dns.Msg]
-	transportCacheLock compatible.Map[dns.Question, chan struct{}]
+	transportCacheLock compatible.Map[transportCacheKey, chan struct{}]
 }
 
 type ClientOptions struct {
@@ -109,6 +109,45 @@ func extractNegativeTTL(response *dns.Msg) (uint32, bool) {
 	return 0, false
 }
 
+func isCacheableOPT(opt *dns.OPT) bool {
+	if opt.Do() {
+		return false
+	}
+	for _, o := range opt.Option {
+		switch o.Option() {
+		case dns.EDNS0PADDING, dns.EDNS0COOKIE, dns.EDNS0TCPKEEPALIVE:
+			// Harmless transport/privacy EDNS0 options sent by iOS mDNSResponder
+			// do not affect the DNS answer content and must not disable caching.
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func negativeStrategyResponse(message *dns.Msg, ttl uint32) *dns.Msg {
+	resp := FixedResponseStatus(message, dns.RcodeSuccess)
+	resp.Ns = []dns.RR{
+		&dns.SOA{
+			Hdr: dns.RR_Header{
+				Name:   message.Question[0].Name,
+				Rrtype: dns.TypeSOA,
+				Class:  dns.ClassINET,
+				Ttl:    ttl,
+			},
+			Ns:      "localhost.",
+			Mbox:    "root.localhost.",
+			Serial:  1,
+			Refresh: ttl,
+			Retry:   ttl,
+			Expire:  ttl,
+			Minttl:  ttl,
+		},
+	}
+	return resp
+}
+
 func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(responseAddrs []netip.Addr) bool) (*dns.Msg, error) {
 	if len(message.Question) == 0 {
 		if c.logger != nil {
@@ -121,7 +160,7 @@ func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, m
 		if c.logger != nil {
 			c.logger.DebugContext(ctx, "strategy rejected")
 		}
-		return FixedResponseStatus(message, dns.RcodeSuccess), nil
+		return negativeStrategyResponse(message, 60), nil
 	}
 	clientSubnet := options.ClientSubnet
 	if !clientSubnet.IsValid() {
@@ -131,24 +170,31 @@ func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, m
 		message = SetClientSubnet(message, clientSubnet)
 	}
 
+	var optCacheable bool
+	if len(message.Extra) == 0 {
+		optCacheable = true
+	} else if len(message.Extra) == 1 && message.Extra[0].Header().Rrtype == dns.TypeOPT && message.Extra[0].Header().Class > 0 {
+		if opt, ok := message.Extra[0].(*dns.OPT); ok {
+			optCacheable = isCacheableOPT(opt)
+		}
+	}
 	isSimpleRequest := len(message.Question) == 1 &&
 		len(message.Ns) == 0 &&
-		(len(message.Extra) == 0 || len(message.Extra) == 1 &&
-			message.Extra[0].Header().Rrtype == dns.TypeOPT &&
-			message.Extra[0].Header().Class > 0 &&
-			message.Extra[0].Header().Ttl == 0 &&
-			len(message.Extra[0].(*dns.OPT).Option) == 0) &&
+		optCacheable &&
 		!options.ClientSubnet.IsValid()
 	disableCache := !isSimpleRequest || c.disableCache || options.DisableCache
 	if !disableCache {
 		if c.cache != nil {
 			cond, loaded := c.cacheLock.LoadOrStore(question, make(chan struct{}))
 			if loaded {
+				timer := time.NewTimer(c.timeout)
 				select {
 				case <-cond:
-				case <-time.After(c.timeout):
+					timer.Stop()
+				case <-timer.C:
 					return nil, E.New("cache wait timeout")
 				case <-ctx.Done():
+					timer.Stop()
 					return nil, ctx.Err()
 				}
 			} else {
@@ -158,18 +204,25 @@ func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, m
 				}()
 			}
 		} else if c.transportCache != nil {
-			cond, loaded := c.transportCacheLock.LoadOrStore(question, make(chan struct{}))
+			lockKey := transportCacheKey{
+				Question:     question,
+				transportTag: transport.Tag(),
+			}
+			cond, loaded := c.transportCacheLock.LoadOrStore(lockKey, make(chan struct{}))
 			if loaded {
+				timer := time.NewTimer(c.timeout)
 				select {
 				case <-cond:
-				case <-time.After(c.timeout):
+					timer.Stop()
+				case <-timer.C:
 					return nil, E.New("cache wait timeout")
 				case <-ctx.Done():
+					timer.Stop()
 					return nil, ctx.Err()
 				}
 			} else {
 				defer func() {
-					c.transportCacheLock.Delete(question)
+					c.transportCacheLock.Delete(lockKey)
 					close(cond)
 				}()
 			}
@@ -290,6 +343,11 @@ func (c *Client) Exchange(ctx context.Context, transport adapter.DNSTransport, m
 				}
 			}
 		}
+	}
+	if timeToLive == 0 && question.Qtype == dns.TypeHTTPS && len(response.Answer) == 0 && response.Rcode == dns.RcodeSuccess {
+		// iOS fires a TypeHTTPS (QTYPE 65) query alongside every A lookup; cache
+		// NODATA without an SOA for 60s so repeat connections avoid upstream DoH RTTs.
+		timeToLive = 60
 	}
 	if options.RewriteTTL != nil {
 		timeToLive = *options.RewriteTTL
@@ -481,31 +539,16 @@ func (c *Client) loadResponse(question dns.Question, transport adapter.DNSTransp
 			}
 			return nil, 0
 		}
-		var originTTL int
-		for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
-			for _, record := range recordList {
-				if originTTL == 0 || record.Header().Ttl > 0 && int(record.Header().Ttl) < originTTL {
-					originTTL = int(record.Header().Ttl)
-				}
-			}
-		}
 		nowTTL := int(expireAt.Sub(timeNow).Seconds())
 		if nowTTL < 0 {
 			nowTTL = 0
 		}
 		response = response.Copy()
-		if originTTL > 0 {
-			duration := uint32(originTTL - nowTTL)
-			for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
-				for _, record := range recordList {
-					record.Header().Ttl = record.Header().Ttl - duration
-				}
-			}
-		} else {
-			for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
-				for _, record := range recordList {
-					record.Header().Ttl = uint32(nowTTL)
-				}
+		// Every stored record's TTL was normalized on store, so setting nowTTL
+		// directly is exact and immune to uint32 underflow after backward clock jumps.
+		for _, recordList := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+			for _, record := range recordList {
+				record.Header().Ttl = uint32(nowTTL)
 			}
 		}
 		return response, nowTTL

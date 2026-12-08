@@ -60,6 +60,12 @@ func (b *Broadcaster[T]) Unsubscribe(ch <-chan T) {
 	}
 }
 
+func (b *Broadcaster[T]) HasSubscribers() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.subs) > 0
+}
+
 func (b *Broadcaster[T]) Publish(event T) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()

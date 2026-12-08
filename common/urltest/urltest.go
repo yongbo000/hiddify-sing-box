@@ -42,7 +42,12 @@ func (s *HistoryStorage) LoadURLTestHistory(tag string) *adapter.URLTestHistory 
 	}
 	s.access.RLock()
 	defer s.access.RUnlock()
-	return s.delayHistory[tag]
+	stored := s.delayHistory[tag]
+	if stored == nil {
+		return nil
+	}
+	copied := *stored
+	return &copied
 }
 
 func (s *HistoryStorage) DeleteURLTestHistory(tag string) {

@@ -2,7 +2,6 @@ package dns
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -10,9 +9,11 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -79,7 +80,32 @@ func (c *fakeDNSClient) Exchange(ctx context.Context, transport adapter.DNSTrans
 }
 
 func (c *fakeDNSClient) Lookup(ctx context.Context, transport adapter.DNSTransport, domain string, options adapter.DNSQueryOptions, responseChecker func(responseAddrs []netip.Addr) bool) ([]netip.Addr, error) {
-	return nil, errors.New("not implemented")
+	c.accessLock.Lock()
+	tag := transport.Tag()
+	c.calls[tag]++
+	rejectErr := c.reject[tag]
+	c.accessLock.Unlock()
+	if rejectErr != nil {
+		return nil, rejectErr
+	}
+	msg := &mDNS.Msg{
+		MsgHdr: mDNS.MsgHdr{Id: 1},
+		Question: []mDNS.Question{{
+			Name:  mDNS.Fqdn(domain),
+			Qtype: mDNS.TypeA,
+		}},
+	}
+	resp, err := transport.Exchange(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	var addrs []netip.Addr
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*mDNS.A); ok {
+			addrs = append(addrs, M.AddrFromIP(a.A))
+		}
+	}
+	return addrs, nil
 }
 
 func (c *fakeDNSClient) ClearCache() {}
@@ -427,5 +453,159 @@ func TestTransportCooldownExpires(t *testing.T) {
 	router.failedMu.Unlock()
 	if stillPresent {
 		t.Fatal("expected the expired cooldown entry to be removed")
+	}
+}
+
+func TestLookupPinnedTransportFallsOverViaBypassRuleAndCooldown(t *testing.T) {
+	fixture := newFailoverFixture(t)
+
+	// Pinned primary transport (as used by DefaultDomainResolver) must bound
+	// the primary attempt and fail over to secondary via matching BypassIfFailed rule.
+	startAt := time.Now()
+	addrs, err := fixture.router.Lookup(context.Background(), "proxy.example.com", adapter.DNSQueryOptions{
+		Transport: fixture.primary,
+		Strategy:  C.DomainStrategyIPv4Only,
+	})
+	elapsed := time.Since(startAt)
+	if err != nil {
+		t.Fatalf("pinned Lookup failover failed: %v", err)
+	}
+	if len(addrs) != 1 || addrs[0].String() != "8.8.8.8" {
+		t.Fatalf("expected failover answer [8.8.8.8], got %v", addrs)
+	}
+	if elapsed < fixture.router.bypassAttemptTimeout || elapsed > time.Second {
+		t.Fatalf("unexpected failover duration %v", elapsed)
+	}
+	if !fixture.router.isTransportInCooldown("primary", time.Now()) {
+		t.Fatal("expected failed pinned primary to enter cooldown")
+	}
+
+	// Second pinned Lookup during cooldown must skip primary immediately.
+	startAt = time.Now()
+	addrs, err = fixture.router.Lookup(context.Background(), "proxy.example.com", adapter.DNSQueryOptions{
+		Transport: fixture.primary,
+		Strategy:  C.DomainStrategyIPv4Only,
+	})
+	elapsed = time.Since(startAt)
+	if err != nil || len(addrs) != 1 || addrs[0].String() != "8.8.8.8" {
+		t.Fatalf("second pinned Lookup failed: addrs=%v err=%v", addrs, err)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("cooldown skip took %v, expected immediate fallback", elapsed)
+	}
+	if primaryCalls := fixture.client.CallCount("primary"); primaryCalls != 1 {
+		t.Fatalf("expected primary to stay at 1 call during cooldown, got %d", primaryCalls)
+	}
+}
+
+func TestClientCachesEDNS0PaddingTypeHTTPSAndIsolatesIndependentLocks(t *testing.T) {
+	var hitsMu sync.Mutex
+	hits := make(map[string]int)
+
+	makeTransport := func(tag string, ip string, delay time.Duration) *fakeDNSTransport {
+		return &fakeDNSTransport{
+			tag: tag,
+			handler: func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+				if delay > 0 {
+					time.Sleep(delay)
+				}
+				hitsMu.Lock()
+				hits[tag]++
+				hitsMu.Unlock()
+				if message.Question[0].Qtype == mDNS.TypeHTTPS {
+					return FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+				}
+				return newAnswer(message, ip), nil
+			},
+		}
+	}
+
+	t1 := makeTransport("direct", "1.1.1.1", 0)
+	t2 := makeTransport("remote", "8.8.8.8", 0)
+	client := NewClient(ClientOptions{
+		IndependentCache: true,
+		CacheCapacity:    1024,
+		Logger:           logger.NOP(),
+	})
+
+	// 1. EDNS0 PADDING/COOKIE must NOT disable caching.
+	qPad := newTestQuery()
+	opt := &mDNS.OPT{
+		Hdr: mDNS.RR_Header{Name: ".", Rrtype: mDNS.TypeOPT, Class: 1232},
+		Option: []mDNS.EDNS0{
+			&mDNS.EDNS0_PADDING{Padding: make([]byte, 16)},
+			&mDNS.EDNS0_COOKIE{Code: mDNS.EDNS0COOKIE, Cookie: "0102030405060708"},
+		},
+	}
+	qPad.Extra = []mDNS.RR{opt}
+	if _, err := client.Exchange(context.Background(), t1, qPad, adapter.DNSQueryOptions{}, nil); err != nil {
+		t.Fatalf("first EDNS0 exchange failed: %v", err)
+	}
+	if _, err := client.Exchange(context.Background(), t1, qPad, adapter.DNSQueryOptions{}, nil); err != nil {
+		t.Fatalf("second EDNS0 exchange failed: %v", err)
+	}
+	hitsMu.Lock()
+	directHits := hits["direct"]
+	hitsMu.Unlock()
+	if directHits != 1 {
+		t.Fatalf("expected EDNS0-padded query to hit cache (1 transport call), got %d", directHits)
+	}
+
+	// 2. TypeHTTPS empty NODATA must be cached for 60s instead of hitting upstream every time.
+	qHTTPS := &mDNS.Msg{
+		MsgHdr:   mDNS.MsgHdr{Id: 2},
+		Question: []mDNS.Question{{Name: "apple.com.", Qtype: mDNS.TypeHTTPS, Qclass: mDNS.ClassINET}},
+	}
+	if _, err := client.Exchange(context.Background(), t1, qHTTPS, adapter.DNSQueryOptions{}, nil); err != nil {
+		t.Fatalf("first TypeHTTPS exchange failed: %v", err)
+	}
+	if _, err := client.Exchange(context.Background(), t1, qHTTPS, adapter.DNSQueryOptions{}, nil); err != nil {
+		t.Fatalf("second TypeHTTPS exchange failed: %v", err)
+	}
+	hitsMu.Lock()
+	directHits = hits["direct"]
+	hitsMu.Unlock()
+	if directHits != 2 {
+		t.Fatalf("expected TypeHTTPS NODATA to be cached (total 2 calls on direct), got %d", directHits)
+	}
+
+	// 3. Strategy-rejected AAAA returns a synthetic 60s negative SOA without hitting upstream.
+	qAAAA := &mDNS.Msg{
+		MsgHdr:   mDNS.MsgHdr{Id: 3},
+		Question: []mDNS.Question{{Name: "example.com.", Qtype: mDNS.TypeAAAA, Qclass: mDNS.ClassINET}},
+	}
+	respAAAA, err := client.Exchange(context.Background(), t1, qAAAA, adapter.DNSQueryOptions{
+		Strategy: C.DomainStrategyIPv4Only,
+	}, nil)
+	if err != nil {
+		t.Fatalf("strategy-rejected AAAA failed: %v", err)
+	}
+	if len(respAAAA.Ns) == 0 {
+		t.Fatal("expected negative SOA authority record for strategy-rejected AAAA")
+	}
+
+	// 4. IndependentCache inflight locks must be isolated by transportTag (concurrent
+	// queries for the same domain on different transports must not block each other).
+	slowDirect := makeTransport("slow-direct", "1.1.1.1", 120*time.Millisecond)
+	fastRemote := makeTransport("fast-remote", "8.8.8.8", 0)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = client.Exchange(context.Background(), slowDirect, newTestQuery(), adapter.DNSQueryOptions{}, nil)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	start := time.Now()
+	resp, err := client.Exchange(context.Background(), fastRemote, newTestQuery(), adapter.DNSQueryOptions{}, nil)
+	elapsed := time.Since(start)
+	wg.Wait()
+	if err != nil || len(resp.Answer) != 1 {
+		t.Fatalf("fastRemote exchange failed: resp=%v err=%v", resp, err)
+	}
+	if elapsed > 60*time.Millisecond {
+		t.Fatalf("fastRemote waited %v behind slowDirect; transportCacheLock collided across transports", elapsed)
+	}
+	if _, err := client.Exchange(context.Background(), t2, newTestQuery(), adapter.DNSQueryOptions{}, nil); err != nil {
+		t.Fatalf("t2 exchange failed: %v", err)
 	}
 }

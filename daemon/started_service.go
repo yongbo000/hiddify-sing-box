@@ -4,12 +4,14 @@ import (
 	"context"
 	"os"
 	"runtime"
+	runtimeDebug "runtime/debug"
 	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/conntrack"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -56,6 +58,7 @@ type StartedService struct {
 	clashModeObserver       *observable.Observer[struct{}]
 
 	extraServices []adapter.LifecycleService //H
+	disposeOnce   sync.Once
 }
 
 type ServiceOptions struct {
@@ -238,7 +241,21 @@ func (s *StartedService) CloseService() error {
 	s.updateStatus(ServiceStatus_IDLE)
 	s.serviceAccess.Unlock()
 	runtime.GC()
+	if C.IsIos {
+		runtimeDebug.FreeOSMemory()
+	}
 	return nil
+}
+
+// Dispose closes the long-lived observable subscribers so replacing a
+// StartedService does not leak their internal dispatch goroutines.
+func (s *StartedService) Dispose() {
+	s.disposeOnce.Do(func() {
+		_ = s.serviceStatusSubscriber.Close()
+		_ = s.logSubscriber.Close()
+		_ = s.urlTestSubscriber.Close()
+		_ = s.clashModeSubscriber.Close()
+	})
 }
 
 func (s *StartedService) SetError(err error) {
@@ -269,7 +286,10 @@ func (s *StartedService) SubscribeServiceStatus(empty *emptypb.Empty, server grp
 		return err
 	}
 	defer s.serviceStatusObserver.UnSubscribe(subscription)
-	err = server.Send(s.serviceStatus)
+	s.serviceAccess.RLock()
+	currentStatus := s.serviceStatus
+	s.serviceAccess.RUnlock()
+	err = server.Send(currentStatus)
 	if err != nil {
 		return err
 	}

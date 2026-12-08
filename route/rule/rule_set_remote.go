@@ -34,6 +34,13 @@ import (
 
 var _ adapter.RuleSet = (*RemoteRuleSet)(nil)
 
+// iosRemoteFetchSem serializes remote rule-set downloads and zlib/SRS parsing
+// on iOS so concurrent rule-sets do not multiply peak memory inside the 50 MiB
+// NetworkExtension Jetsam budget.
+var iosRemoteFetchSem = make(chan struct{}, 1)
+
+const maxRemoteRuleSetBytes = 32 * 1024 * 1024
+
 type RemoteRuleSet struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -43,16 +50,30 @@ type RemoteRuleSet struct {
 	updateInterval time.Duration
 	dialer         N.Dialer
 	access         sync.RWMutex
-	rules          []adapter.HeadlessRule
+	rules          atomic.Pointer[[]adapter.HeadlessRule]
 	metadata       adapter.RuleSetMetadata
 	lastUpdated    time.Time
 	lastEtag       string
 	updateTicker   *time.Ticker
-	startupTicker  *time.Ticker //H
 	cacheFile      adapter.CacheFile
 	pauseManager   pause.Manager
 	callbacks      list.List[adapter.RuleSetUpdateCallback]
 	refs           atomic.Int32
+}
+
+func (s *RemoteRuleSet) loadRules() []adapter.HeadlessRule {
+	if rulesPtr := s.rules.Load(); rulesPtr != nil {
+		return *rulesPtr
+	}
+	return nil
+}
+
+func (s *RemoteRuleSet) storeRules(rules []adapter.HeadlessRule) {
+	if len(rules) == 0 {
+		s.rules.Store(nil)
+		return
+	}
+	s.rules.Store(&rules)
 }
 
 func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, options option.RuleSet) *RemoteRuleSet {
@@ -79,7 +100,7 @@ func (s *RemoteRuleSet) Name() string {
 }
 
 func (s *RemoteRuleSet) String() string {
-	return strings.Join(F.MapToString(s.rules), " ")
+	return strings.Join(F.MapToString(s.loadRules()), " ")
 }
 
 func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -112,7 +133,6 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 	// 		s.logger.Error(E.Cause(err, "initial rule-set: ", s.options.Tag))
 	// 	}
 	// }
-	s.startupTicker = time.NewTicker(10 * time.Second)
 	s.updateTicker = time.NewTicker(s.updateInterval)
 	return nil
 }
@@ -129,9 +149,7 @@ func (s *RemoteRuleSet) Metadata() adapter.RuleSetMetadata {
 }
 
 func (s *RemoteRuleSet) ExtractIPSet() []*netipx.IPSet {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return common.FlatMap(s.rules, extractIPSetFromRule)
+	return common.FlatMap(s.loadRules(), extractIPSetFromRule)
 }
 
 func (s *RemoteRuleSet) IncRef() {
@@ -146,7 +164,7 @@ func (s *RemoteRuleSet) DecRef() {
 
 func (s *RemoteRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.rules = nil
+		s.storeRules(nil)
 	}
 }
 
@@ -196,7 +214,7 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	s.metadata.ContainsProcessRule = HasHeadlessRule(plainRuleSet.Rules, isProcessHeadlessRule)
 	s.metadata.ContainsWIFIRule = HasHeadlessRule(plainRuleSet.Rules, isWIFIHeadlessRule)
 	s.metadata.ContainsIPCIDRRule = HasHeadlessRule(plainRuleSet.Rules, isIPCIDRHeadlessRule)
-	s.rules = rules
+	s.storeRules(rules)
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
 	for _, callback := range callbacks {
@@ -206,25 +224,49 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 }
 
 func (s *RemoteRuleSet) loopUpdate() {
-	if time.Since(s.lastUpdated) > s.updateInterval {
+	if s.lastUpdated.IsZero() || time.Since(s.lastUpdated) > s.updateInterval {
+		if s.pauseManager != nil {
+			s.pauseManager.WaitActive()
+			if s.ctx.Err() != nil {
+				return
+			}
+		}
 		s.updateOnce()
 	}
+	backoff := 10 * time.Second
+	const maxStartupBackoff = 10 * time.Minute
 	for s.lastUpdated.IsZero() {
+		timer := time.NewTimer(backoff)
 		select {
 		case <-s.ctx.Done():
+			timer.Stop()
 			return
-		case <-s.startupTicker.C:
-			s.updateOnce()
+		case <-timer.C:
 		}
-
+		if s.pauseManager != nil {
+			s.pauseManager.WaitActive()
+			if s.ctx.Err() != nil {
+				return
+			}
+		}
+		s.updateOnce()
+		backoff *= 3
+		if backoff > maxStartupBackoff {
+			backoff = maxStartupBackoff
+		}
 	}
 
 	for {
-		runtime.GC()
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.updateTicker.C:
+			if s.pauseManager != nil {
+				s.pauseManager.WaitActive()
+				if s.ctx.Err() != nil {
+					return
+				}
+			}
 			s.updateOnce()
 		}
 	}
@@ -235,17 +277,26 @@ func (s *RemoteRuleSet) updateOnce() {
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.options.Tag, ": ", err)
 	} else if s.refs.Load() == 0 {
-		s.rules = nil
+		s.storeRules(nil)
 	}
 }
 
 func (s *RemoteRuleSet) fetch(ctx context.Context, startContext *adapter.HTTPStartContext) error {
+	if C.IsIos {
+		select {
+		case iosRemoteFetchSem <- struct{}{}:
+			defer func() { <-iosRemoteFetchSem }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	s.logger.Debug("updating rule-set ", s.options.Tag, " from URL: ", s.options.RemoteOptions.URL)
 	var httpClient *http.Client
 	if startContext != nil {
 		httpClient = startContext.HTTPClient(s.options.RemoteOptions.DownloadDetour, s.dialer)
 	} else {
 		httpClient = &http.Client{
+			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				ForceAttemptHTTP2:   true,
 				TLSHandshakeTimeout: C.TCPTimeout,
@@ -258,6 +309,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, startContext *adapter.HTTPSta
 				},
 			},
 		}
+		defer httpClient.CloseIdleConnections()
 	}
 	request, err := http.NewRequest("GET", s.options.RemoteOptions.URL, nil)
 	if err != nil {
@@ -270,6 +322,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, startContext *adapter.HTTPSta
 	if err != nil {
 		return err
 	}
+	defer response.Body.Close()
 	switch response.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotModified:
@@ -290,17 +343,17 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, startContext *adapter.HTTPSta
 	default:
 		return E.New("unexpected status: ", response.Status)
 	}
-	content, err := io.ReadAll(response.Body)
+	content, err := io.ReadAll(io.LimitReader(response.Body, maxRemoteRuleSetBytes+1))
 	if err != nil {
-		response.Body.Close()
 		return err
+	}
+	if len(content) > maxRemoteRuleSetBytes {
+		return E.New("rule-set exceeds max size: ", s.options.Tag)
 	}
 	err = s.loadBytes(content)
 	if err != nil {
-		response.Body.Close()
 		return err
 	}
-	response.Body.Close()
 	eTagHeader := response.Header.Get("Etag")
 	if eTagHeader != "" {
 		s.lastEtag = eTagHeader
@@ -316,16 +369,14 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, startContext *adapter.HTTPSta
 			s.logger.Error("save rule-set cache: ", err)
 		}
 	}
+	runtime.GC()
 	s.logger.Info("updated rule-set ", s.options.Tag)
 	return nil
 }
 
 func (s *RemoteRuleSet) Close() error {
-	s.rules = nil
+	s.storeRules(nil)
 	s.cancel()
-	if s.startupTicker != nil {
-		s.startupTicker.Stop()
-	}
 	if s.updateTicker != nil {
 		s.updateTicker.Stop()
 	}
@@ -333,7 +384,7 @@ func (s *RemoteRuleSet) Close() error {
 }
 
 func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
-	for _, rule := range s.rules {
+	for _, rule := range s.loadRules() {
 		if rule.Match(metadata) {
 			return true
 		}

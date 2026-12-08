@@ -2,6 +2,7 @@ package conntrack
 
 import (
 	runtimeDebug "runtime/debug"
+	"sync/atomic"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -9,24 +10,27 @@ import (
 )
 
 var (
-	KillerEnabled   bool
-	MemoryLimit     uint64
-	killerLastCheck time.Time
+	KillerEnabled       bool
+	MemoryLimit         uint64
+	killerLastCheckNano atomic.Int64
 )
 
 func KillerCheck() error {
 	if !KillerEnabled {
 		return nil
 	}
-	nowTime := time.Now()
-	if nowTime.Sub(killerLastCheck) < 3*time.Second {
+	nowNano := time.Now().UnixNano()
+	last := killerLastCheckNano.Load()
+	if nowNano-last < int64(time.Second) {
 		return nil
 	}
-	killerLastCheck = nowTime
+	if !killerLastCheckNano.CompareAndSwap(last, nowNano) {
+		return nil
+	}
 	if memory.Total() > MemoryLimit {
 		Close()
 		go func() {
-			time.Sleep(time.Second)
+			time.Sleep(500 * time.Millisecond)
 			runtimeDebug.FreeOSMemory()
 		}()
 		return E.New("out of memory")

@@ -140,15 +140,14 @@ func (t *HTTPSTransport) Start(stage adapter.StartStage) error {
 func (t *HTTPSTransport) Close() error {
 	t.transportAccess.Lock()
 	defer t.transportAccess.Unlock()
-	t.transport.CloseIdleConnections()
-	t.transport = t.transport.Clone()
+	t.transport.CloseAll()
 	return nil
 }
 
 func (t *HTTPSTransport) Reset() {
 	t.transportAccess.Lock()
 	defer t.transportAccess.Unlock()
-	t.transport.CloseIdleConnections()
+	t.transport.CloseAll()
 	t.transport = t.transport.Clone()
 }
 
@@ -163,7 +162,7 @@ func (t *HTTPSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 			if t.transportResetAt.After(startAt) {
 				return nil, err
 			}
-			t.transport.CloseIdleConnections()
+			t.transport.CloseAll()
 			t.transport = t.transport.Clone()
 			t.transportResetAt = time.Now()
 		}
@@ -212,7 +211,9 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		}
 		err = responseMessage.Unpack(responseBuffer.Bytes())
 	} else {
-		rawMessage, err = io.ReadAll(response.Body)
+		// Cap unbounded DoH response reads to 64 KiB (DNS message max over TCP/DoH)
+		// to prevent memory spikes from captive-portal HTML responses.
+		rawMessage, err = io.ReadAll(io.LimitReader(response.Body, 65536))
 		if err != nil {
 			return nil, err
 		}

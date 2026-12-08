@@ -122,9 +122,6 @@ func (t *UDPTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.M
 	defer t.EndQuery()
 
 	response, err := t.exchange(ctx, message)
-	if t.queryId%100 == 0 {
-		t.Logger.Debug("sent dns queries: ", t.queryId)
-	}
 	if err != nil {
 		return nil, err
 	}

@@ -460,8 +460,34 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 		if options.Strategy == C.DomainStrategyAsIS {
 			options.Strategy = r.defaultDomainStrategy
 		}
-		responseAddrs, err = r.client.Lookup(ctx, transport, domain, options, nil)
-	} else {
+		// If the caller pinned a transport (e.g. DefaultDomainResolver = dns-direct),
+		// honour any matching bypass_if_failed rules (such as proxyServerDomainDNSRules)
+		// so a failing primary direct resolver still fails over to its fallback.
+		hasFailoverRule := r.hasBypassRuleForTransport(ctx, transport.Tag())
+		if !hasFailoverRule {
+			responseAddrs, err = r.client.Lookup(ctx, transport, domain, options, nil)
+		} else {
+			if !r.isTransportInCooldown(transport.Tag(), time.Now()) {
+				attemptTimeout := r.bypassAttemptTimeout
+				if attemptTimeout <= 0 {
+					attemptTimeout = defaultBypassAttemptTimeout
+				}
+				attemptCtx, attemptCancel := context.WithTimeout(ctx, attemptTimeout)
+				responseAddrs, err = r.client.Lookup(attemptCtx, transport, domain, options, nil)
+				attemptCancel()
+				if err == nil && len(responseAddrs) > 0 {
+					r.clearTransportFailure(transport.Tag())
+					goto response
+				}
+				if ctx.Err() == nil {
+					r.markTransportFailed(transport.Tag(), time.Now())
+				}
+			}
+			// Fall through to rule-based failover when the pinned primary failed or is in cooldown.
+			options.Transport = nil
+		}
+	}
+	if options.Transport == nil {
 		var (
 			transport adapter.DNSTransport
 			rule      adapter.DNSRule
@@ -504,9 +530,44 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 			if dnsOptions.Strategy == C.DomainStrategyAsIS {
 				dnsOptions.Strategy = r.defaultDomainStrategy
 			}
-			responseAddrs, err = r.client.Lookup(dnsCtx, transport, domain, dnsOptions, responseCheck)
-			if rule != nil && len(responseAddrs) == 0 && rule.BypassIfFailed() && ruleIndex != -1 {
+			bypassEligible := rule != nil && rule.BypassIfFailed() && ruleIndex != -1
+			if bypassEligible && r.isTransportInCooldown(transport.Tag(), time.Now()) {
+				r.logger.DebugContext(ctx, "skip ", transport.Tag(), " in cooldown for lookup ", domain)
 				continue
+			}
+			attemptCtx := dnsCtx
+			var attemptCancel context.CancelFunc
+			if bypassEligible {
+				attemptTimeout := r.bypassAttemptTimeout
+				if attemptTimeout <= 0 {
+					attemptTimeout = defaultBypassAttemptTimeout
+				}
+				attemptCtx, attemptCancel = context.WithTimeout(dnsCtx, attemptTimeout)
+			}
+			responseAddrs, err = r.client.Lookup(attemptCtx, transport, domain, dnsOptions, responseCheck)
+			if attemptCancel != nil {
+				attemptCancel()
+			}
+			if err != nil {
+				rejected := errors.Is(err, ErrResponseRejected) || errors.Is(err, ErrResponseRejectedCached)
+				if bypassEligible {
+					if !rejected && ctx.Err() == nil {
+						r.markTransportFailed(transport.Tag(), time.Now())
+					}
+					if ctx.Err() == nil {
+						continue
+					}
+				}
+				if responseCheck != nil && rejected {
+					continue
+				}
+			} else if len(responseAddrs) == 0 && bypassEligible {
+				if ctx.Err() == nil {
+					r.markTransportFailed(transport.Tag(), time.Now())
+					continue
+				}
+			} else if bypassEligible {
+				r.clearTransportFailure(transport.Tag())
 			}
 			if responseCheck == nil || err == nil {
 				break
@@ -520,6 +581,24 @@ response:
 		r.logger.InfoContext(ctx, "lookup succeed for ", domain, ": ", strings.Join(F.MapToString(responseAddrs), " "))
 	}
 	return responseAddrs, err
+}
+
+func (r *Router) hasBypassRuleForTransport(ctx context.Context, transportTag string) bool {
+	metadata := adapter.ContextFrom(ctx)
+	if metadata == nil {
+		return false
+	}
+	for _, rule := range r.rules {
+		if !rule.BypassIfFailed() {
+			continue
+		}
+		if routeAction, ok := rule.Action().(*R.RuleActionDNSRoute); ok && routeAction.Server == transportTag {
+			if rule.Match(metadata) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isAddressQuery(message *mDNS.Msg) bool {

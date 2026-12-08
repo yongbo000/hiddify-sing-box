@@ -209,6 +209,11 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			udpTimeout = C.ProtocolTimeouts[protocol]
 		}
 	}
+	if udpTimeout == 0 && C.IsIos {
+		// Prevent non-standard-port UDP flows from holding NAT entries and
+		// goroutines indefinitely inside the 50 MiB iOS PacketTunnel.
+		udpTimeout = 90 * time.Second
+	}
 	if udpTimeout > 0 {
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
 	}

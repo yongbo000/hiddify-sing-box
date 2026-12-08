@@ -3,6 +3,7 @@ package conntrack
 import (
 	"io"
 	"net"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/x/list"
@@ -11,6 +12,7 @@ import (
 type PacketConn struct {
 	net.PacketConn
 	element *list.Element[io.Closer]
+	closed  atomic.Bool
 }
 
 func NewPacketConn(conn net.PacketConn) (net.PacketConn, error) {
@@ -31,7 +33,7 @@ func NewPacketConn(conn net.PacketConn) (net.PacketConn, error) {
 }
 
 func (c *PacketConn) Close() error {
-	if c.element.Value != nil {
+	if c.closed.CompareAndSwap(false, true) {
 		connAccess.Lock()
 		if c.element.Value != nil {
 			openConnection.Remove(c.element)
