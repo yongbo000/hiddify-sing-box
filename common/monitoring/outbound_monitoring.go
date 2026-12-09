@@ -110,6 +110,10 @@ type OutboundMonitoring struct {
 	// confirmDelay overrides defaultConfirmDelay (tests only).
 	confirmDelay time.Duration
 
+	// Long-term per-outbound health history (see health_log.go).
+	health     *healthStore
+	healthOnce sync.Once
+
 	// Local-connectivity evidence, guarded by evidenceAccess.
 	evidenceAccess  sync.Mutex
 	lastSuccessAt   time.Time
@@ -350,6 +354,7 @@ func (m *OutboundMonitoring) Start(stage adapter.StartStage) error {
 		}
 		m.logger.Info("registered ", len(m.groups), " outbound groups for monitoring")
 		m.loadHistory()
+		m.loadHealth()
 	case adapter.StartStatePostStart:
 		for i := 0; i < m.workersCount; i++ {
 			m.workerWG.Add(1)
@@ -386,6 +391,7 @@ func (m *OutboundMonitoring) stopTimerWorkers() {
 	if m.cacheDirty.Load() {
 		m.saveHistory()
 	}
+	m.saveHealth(true)
 
 	m.pause.UnregisterCallback(m.pauseCallback)
 }
@@ -494,6 +500,7 @@ func (m *OutboundMonitoring) UnsubscribeGroup(groupTag string, observer <-chan G
 func (m *OutboundMonitoring) Close() error {
 	m.closerOnce.Do(func() {
 		m.stopTimerWorkers()
+		m.saveHealth(true)
 
 		// close(m.priorityQueue)
 		// close(m.normalQueue)
@@ -775,6 +782,7 @@ func (m *OutboundMonitoring) runCycle() {
 		if m.cacheDirty.Swap(false) {
 			m.saveHistory()
 		}
+		m.saveHealth(false)
 	}()
 
 	for idx, _ := range m.urls {
@@ -952,6 +960,9 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 			}
 		}
 		state.history.Stats = urltest.RecordProbe(state.history.Stats, true, outcome.history.Delay, outcome.history.TotalDelay, now)
+		if m.countsAsNetworkEvidence(state) {
+			m.recordHealth(outcome.outboundTag, now, true, outcome.history.Delay, outcome.history.TotalDelay)
+		}
 	} else if !m.hasRecentGlobalSuccess(outcome.outboundTag, now) {
 		// No other outbound has proven the local network healthy recently:
 		// this failure cannot be attributed to the node (phone offline, weak
@@ -974,6 +985,7 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 	} else {
 		stats := urltest.RecordProbe(state.history.Stats, false, 0, 0, now)
 		state.history.Stats = stats
+		m.recordHealth(outcome.outboundTag, now, false, 0, 0)
 		if !stats.Down {
 			// Not yet confirmed: re-probe shortly so a real outage is
 			// confirmed within seconds while one transient failure is absorbed.

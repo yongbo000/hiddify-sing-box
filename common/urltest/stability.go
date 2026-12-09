@@ -12,8 +12,9 @@ import (
 // Probing stays at one lightweight probe per outbound per monitoring cycle;
 // stability is inferred from the accumulated window instead of extra probes.
 const (
-	// StabilityWindow is the number of recent probes kept per outbound.
-	StabilityWindow = 10
+	// StabilityWindow is the number of recent probes kept per outbound
+	// (~100 minutes at the default 5-minute probe interval).
+	StabilityWindow = 20
 	// StabilitySampleMaxAge drops samples that no longer describe the current
 	// network (e.g. persisted from yesterday, or from another WiFi).
 	StabilitySampleMaxAge = 12 * time.Hour
