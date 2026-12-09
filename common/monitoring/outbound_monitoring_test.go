@@ -374,86 +374,162 @@ func TestConcurrentEnqueueNeverSetsBothQueues(t *testing.T) {
 	}
 }
 
-// TestApplyResultPreservesRecentLiveDelay covers the iPhone 16 regression: a
-// failed re-probe right after a fresh live success keeps the live latency.
-func TestApplyResultPreservesRecentLiveDelay(t *testing.T) {
-	const tag = "outbound-1"
-
-	m := newTestMonitoring(t, tag)
-	state := m.outbounds[tag]
-	fresh := adapter.URLTestHistory{Time: time.Now(), Delay: 106}
-	state.mu.Lock()
-	state.history = fresh
-	state.queued = true
-	state.priorityQueued = true
-	state.enqueuedCycle = 7
-	state.mu.Unlock()
-
-	m.applyResult(testOutcome{
-		outboundTag: tag,
-		history:     adapter.URLTestHistory{Time: time.Now(), Delay: TimeoutDelay},
-		err:         errors.New("i/o timeout"),
-	})
-
-	state.mu.Lock()
-	delay, historyTime, invalid := state.history.Delay, state.history.Time, state.invalid
-	queued, priorityQueued, enqueuedCycle := state.queued, state.priorityQueued, state.enqueuedCycle
-	state.mu.Unlock()
-
-	if delay != 106 {
-		t.Fatalf("history delay = %d, want preserved 106", delay)
-	}
-	if !historyTime.Equal(fresh.Time) {
-		t.Fatalf("history time = %v, want preserved %v", historyTime, fresh.Time)
-	}
-	if invalid {
-		t.Fatal("state.invalid = true, want false so the scheduler does not re-probe")
-	}
-	if queued || priorityQueued || enqueuedCycle != 0 {
-		t.Fatalf("queue state = (%v, %v, %d), want all cleared", queued, priorityQueued, enqueuedCycle)
-	}
-	stored := m.history.LoadURLTestHistory(tag)
-	if stored == nil || stored.Delay != 106 {
-		t.Fatalf("stored history = %+v, want preserved delay 106", stored)
+// drainPriority returns the outbound tags currently waiting in the priority
+// queue (non-blocking) and clears their queued flags.
+func drainPriority(m *OutboundMonitoring) []string {
+	var tags []string
+	for {
+		select {
+		case task := <-m.priorityQueue:
+			tags = append(tags, task.outboundTag)
+			if state := m.outbounds[task.outboundTag]; state != nil {
+				state.mu.Lock()
+				state.priorityQueued = false
+				state.mu.Unlock()
+			}
+		default:
+			return tags
+		}
 	}
 }
 
-// TestApplyResultOverwritesStaleHistory ensures an old success is still
-// replaced by TimeoutDelay when the failure arrives after the window.
-func TestApplyResultOverwritesStaleHistory(t *testing.T) {
-	const tag = "outbound-1"
+func waitPriority(t *testing.T, m *OutboundMonitoring, want string) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case task := <-m.priorityQueue:
+			if state := m.outbounds[task.outboundTag]; state != nil {
+				state.mu.Lock()
+				state.priorityQueued = false
+				state.mu.Unlock()
+			}
+			if task.outboundTag == want {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("expected a priority probe for %q", want)
+		}
+	}
+}
 
-	m := newTestMonitoring(t, tag)
+func succeed(m *OutboundMonitoring, tag string, delay uint16) {
+	m.applyResult(testOutcome{outboundTag: tag, history: adapter.URLTestHistory{Time: time.Now(), Delay: delay, TotalDelay: delay * 3}})
+}
+
+func fail(m *OutboundMonitoring, tag string) {
+	m.applyResult(testOutcome{outboundTag: tag, history: adapter.URLTestHistory{Time: time.Now(), Delay: TimeoutDelay}, err: errors.New("i/o timeout")})
+}
+
+func stateOf(m *OutboundMonitoring, tag string) (adapter.URLTestHistory, bool) {
 	state := m.outbounds[tag]
 	state.mu.Lock()
-	state.history = adapter.URLTestHistory{Time: time.Now().Add(-11 * time.Second), Delay: 120}
-	state.queued = true
-	state.priorityQueued = true
-	state.mu.Unlock()
+	defer state.mu.Unlock()
+	history := state.history
+	history.Stats = state.history.Stats.Clone()
+	return history, state.invalid
+}
 
-	m.applyResult(testOutcome{
-		outboundTag: tag,
-		history:     adapter.URLTestHistory{Time: time.Now(), Delay: TimeoutDelay},
-		err:         errors.New("i/o timeout"),
-	})
+// A failure while no other outbound has recently proven the local network
+// healthy (phone offline, weak signal) must not be held against the node.
+func TestApplyResultUnattributedFailureIsNotCounted(t *testing.T) {
+	m := newTestMonitoring(t, "a", "b")
+	m.confirmDelay = time.Millisecond
 
-	state.mu.Lock()
-	delay, invalid := state.history.Delay, state.invalid
-	queued, priorityQueued := state.queued, state.priorityQueued
-	state.mu.Unlock()
+	// a has a live good delay, then fails with no global evidence.
+	succeed(m, "a", 106)
+	drainPriority(m)
+	fail(m, "a")
 
-	if delay != TimeoutDelay {
-		t.Fatalf("history delay = %d, want TimeoutDelay %d", delay, TimeoutDelay)
+	history, invalid := stateOf(m, "a")
+	if history.Delay != 106 || invalid {
+		t.Fatalf("delay=%d invalid=%v, want preserved 106 and valid", history.Delay, invalid)
 	}
-	if !invalid {
-		t.Fatal("state.invalid = false, want true for a stale failure")
+	if n := len(history.Stats.Samples); n != 1 || history.Stats.ConsecutiveFailures != 0 {
+		t.Fatalf("samples=%d consecutiveFailures=%d, want the failure ignored", n, history.Stats.ConsecutiveFailures)
 	}
-	if queued || priorityQueued {
-		t.Fatalf("queue state = (%v, %v), want both false", queued, priorityQueued)
+	// A reference probe through another outbound verifies connectivity.
+	waitPriority(t, m, "b")
+
+	// Once b proves the network healthy, a is re-probed.
+	succeed(m, "b", 150)
+	waitPriority(t, m, "a")
+}
+
+// With global evidence, a single failure is a suspicion only: the last good
+// delay is kept and a confirmation probe is scheduled; the second
+// consecutive failure confirms the outage.
+func TestApplyResultConfirmsOutageAfterConsecutiveFailures(t *testing.T) {
+	m := newTestMonitoring(t, "a", "b")
+	m.confirmDelay = time.Millisecond
+
+	succeed(m, "a", 120)
+	succeed(m, "b", 150) // b proves the local network healthy
+	drainPriority(m)
+
+	fail(m, "a")
+	history, invalid := stateOf(m, "a")
+	if history.Delay != 120 || invalid || history.Stats.Down {
+		t.Fatalf("after 1 failure: delay=%d invalid=%v down=%v, want 120/false/false", history.Delay, invalid, history.Stats.Down)
 	}
-	stored := m.history.LoadURLTestHistory(tag)
-	if stored == nil || stored.Delay != TimeoutDelay {
-		t.Fatalf("stored history = %+v, want delay %d", stored, TimeoutDelay)
+	if stored := m.history.LoadURLTestHistory("a"); stored == nil || stored.Delay != 120 {
+		t.Fatalf("stored history = %+v, want preserved delay 120", stored)
+	}
+	waitPriority(t, m, "a") // confirmation probe
+
+	succeed(m, "b", 150) // keep evidence fresh
+	fail(m, "a")
+	history, invalid = stateOf(m, "a")
+	if history.Delay != TimeoutDelay || !invalid || !history.Stats.Down {
+		t.Fatalf("after 2 failures: delay=%d invalid=%v down=%v, want timeout/true/true", history.Delay, invalid, history.Stats.Down)
+	}
+}
+
+// A confirmed-down outbound needs consecutive successes (probation) before it
+// is eligible again.
+func TestApplyResultRecoveryNeedsConsecutiveSuccesses(t *testing.T) {
+	m := newTestMonitoring(t, "a", "b")
+	m.confirmDelay = time.Hour // keep confirmation probes out of the way
+
+	succeed(m, "a", 120)
+	succeed(m, "b", 150)
+	fail(m, "a")
+	succeed(m, "b", 150)
+	fail(m, "a")
+	if history, _ := stateOf(m, "a"); !history.Stats.Down {
+		t.Fatal("expected a to be down")
+	}
+	succeed(m, "a", 110)
+	if history, _ := stateOf(m, "a"); !history.Stats.Down || history.Delay != 110 {
+		t.Fatalf("after 1 success: down=%v delay=%d, want still down with fresh delay", history.Stats.Down, history.Delay)
+	}
+	succeed(m, "a", 110)
+	if history, _ := stateOf(m, "a"); history.Stats.Down {
+		t.Fatal("after 2 successes: want recovered")
+	}
+}
+
+// Real-traffic failures only raise suspicion and trigger a probe; the probe
+// failing confirms the outage.
+func TestReportFailureTriggersVerificationProbe(t *testing.T) {
+	m := newTestMonitoring(t, "a", "b")
+	m.confirmDelay = time.Hour
+
+	succeed(m, "a", 120)
+	drainPriority(m)
+	m.ReportFailure("a")
+	m.ReportFailure("a") // deduplicated until the probe reports back
+	if got := drainPriority(m); len(got) != 1 || got[0] != "a" {
+		t.Fatalf("priority probes = %v, want exactly one for a", got)
+	}
+	if history, _ := stateOf(m, "a"); history.Stats.Down || history.Delay != 120 {
+		t.Fatalf("passive failure alone must not take a down: %+v", history)
+	}
+
+	succeed(m, "b", 150)
+	fail(m, "a")
+	if history, _ := stateOf(m, "a"); !history.Stats.Down {
+		t.Fatal("verification probe failure after a traffic failure must confirm the outage")
 	}
 }
 
@@ -493,5 +569,25 @@ func TestExecuteTaskNotReadyDoesNotStrandRunStage(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("not-ready executeTask did not report outcome to resultCh")
+	}
+}
+
+// skipURLTestOutbound mimics a split-tunnel WireGuard endpoint whose probe is
+// a synthetic success that never touches the Internet.
+type skipURLTestOutbound struct{ *fakeOutbound }
+
+func (o skipURLTestOutbound) SkipURLTest() bool { return true }
+
+func TestSyntheticSuccessIsNotNetworkEvidence(t *testing.T) {
+	m := newTestMonitoring(t, "a")
+	m.outbounds["split-wg"] = &outboundState{outbound: skipURLTestOutbound{newFakeOutbound("split-wg")}, groupTags: []string{}}
+	m.confirmDelay = time.Hour
+
+	succeed(m, "a", 120)
+	succeed(m, "split-wg", 1) // synthetic success must not vouch for the network
+	fail(m, "a")
+	history, _ := stateOf(m, "a")
+	if history.Stats.ConsecutiveFailures != 0 || len(history.Stats.Samples) != 1 {
+		t.Fatalf("failure was attributed using a synthetic success: %+v", history.Stats)
 	}
 }

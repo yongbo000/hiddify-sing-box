@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -140,7 +141,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.history.DeleteURLTestHistory(outbound.Tag())
+	s.group.reportFailure(ctx, outbound, err)
 	return nil, err
 }
 
@@ -158,7 +159,7 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.history.DeleteURLTestHistory(outbound.Tag())
+	s.group.reportFailure(ctx, outbound, err)
 	return nil, err
 }
 
@@ -212,6 +213,36 @@ type URLTestGroup struct {
 	started                      bool
 	monitorDriven                bool
 	lastActive                   common.TypedValue[time.Time]
+
+	// Stability-first switching state, guarded by selectionAccess.
+	selectionAccess sync.Mutex
+	lastSwitch      time.Time
+	startedAt       time.Time
+	pendingTCP      pendingSwitch
+	pendingUDP      pendingSwitch
+	// minDwell overrides DefaultMinDwell (tests only).
+	minDwell time.Duration
+}
+
+// DefaultMinDwell is the minimal time a healthy selected outbound is kept
+// before the group proactively moves to a better one. Failover from a
+// confirmed-down or unstable outbound is never delayed by it.
+const DefaultMinDwell = 15 * time.Minute
+
+// selectionWarmup: right after start, probe results arrive one by one and
+// the first responder is selected by default. During this window a clearly
+// better stable outbound may replace it without dwell/confirmation.
+const selectionWarmup = time.Minute
+
+// proactiveImprovementPercent: a healthy outbound is only replaced by a
+// candidate whose stability score is at least this much better (lower).
+const proactiveImprovementPercent = 30
+
+// pendingSwitch tracks a proactive switch candidate until it is confirmed by
+// a newer probe round.
+type pendingSwitch struct {
+	tag       string
+	firstSeen int64
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
@@ -256,6 +287,9 @@ func (g *URLTestGroup) PostStart() {
 	g.access.Lock()
 	g.started = true
 	g.lastActive.Store(time.Now())
+	g.selectionAccess.Lock()
+	g.startedAt = time.Now()
+	g.selectionAccess.Unlock()
 	monitor := monitoring.Get(g.ctx)
 	if monitor != nil {
 		g.monitorDriven = true
@@ -325,51 +359,154 @@ func (g *URLTestGroup) Close() error {
 	return nil
 }
 
+// Select returns the best outbound for network under the stability-first
+// policy, ignoring the current selection. The boolean reports whether the
+// choice is backed by a usable measurement.
 func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
-	var minDelay uint16
-	var minOutbound adapter.Outbound
-	switch network {
-	case N.NetworkTCP:
-		if selected := g.selectedOutboundTCP.Load(); selected != nil {
-			if history := g.history.LoadURLTestHistory(RealTag(selected)); history != nil && history.Delay > 0 && history.Delay < 65535 {
-				minOutbound = selected
-				minDelay = history.Delay
-			}
-		}
-	case N.NetworkUDP:
-		if selected := g.selectedOutboundUDP.Load(); selected != nil {
-			if history := g.history.LoadURLTestHistory(RealTag(selected)); history != nil && history.Delay > 0 && history.Delay < 65535 {
-				minOutbound = selected
-				minDelay = history.Delay
-			}
+	best, _, ok := g.best(network, time.Now())
+	if best != nil {
+		return best, ok
+	}
+	for _, detour := range g.outbounds {
+		if common.Contains(detour.Network(), network) {
+			return detour, false
 		}
 	}
+	return nil, false
+}
+
+func (g *URLTestGroup) summarize(detour adapter.Outbound, now time.Time) urltest.StabilitySummary {
+	return urltest.Summarize(g.history.LoadURLTestHistory(RealTag(detour)), now)
+}
+
+// best picks, by stability score (median delay + jitter + failure penalty):
+//  1. outbounds eligible under the stability policy (not down, success rate
+//     over the window >= MinSuccessRate);
+//  2. otherwise usable outbounds that are not confirmed down;
+//  3. otherwise any outbound with a usable latest delay (incl. probation).
+func (g *URLTestGroup) best(network string, now time.Time) (adapter.Outbound, urltest.StabilitySummary, bool) {
+	var (
+		bestOut  [3]adapter.Outbound
+		bestSum  [3]urltest.StabilitySummary
+		bestSeen [3]bool
+	)
 	for _, detour := range g.outbounds {
 		if !common.Contains(detour.Network(), network) {
 			continue
 		}
-		history := g.history.LoadURLTestHistory(RealTag(detour))
-		// Failed/timed-out probes store Delay == 65535; skip them and compare
-		// in uint32 so `uint16(65535) + tolerance` can never wrap around to beat
-		// a healthy node.
-		if history == nil || history.Delay == 0 || history.Delay >= 65535 {
+		summary := g.summarize(detour, now)
+		if !summary.Valid {
 			continue
 		}
-		if minDelay == 0 || uint32(minDelay) > uint32(history.Delay)+uint32(g.tolerance) {
-			minDelay = history.Delay
-			minOutbound = detour
+		tier := 2
+		if summary.Eligible {
+			tier = 0
+		} else if !summary.Down {
+			tier = 1
+		}
+		if !bestSeen[tier] || summary.Score < bestSum[tier].Score {
+			bestOut[tier], bestSum[tier], bestSeen[tier] = detour, summary, true
 		}
 	}
-	if minOutbound == nil {
-		for _, detour := range g.outbounds {
-			if !common.Contains(detour.Network(), network) {
-				continue
-			}
-			return detour, false
+	for tier := range bestOut {
+		if bestSeen[tier] {
+			return bestOut[tier], bestSum[tier], true
+		}
+	}
+	return nil, urltest.StabilitySummary{}, false
+}
+
+// clearlyBetter reports whether candidate beats current by both the absolute
+// tolerance and the relative proactive improvement threshold.
+func clearlyBetter(candidate, current urltest.StabilitySummary, tolerance uint16) bool {
+	if uint64(candidate.Score)+uint64(tolerance) > uint64(current.Score) {
+		return false
+	}
+	return uint64(candidate.Score)*100 <= uint64(current.Score)*(100-proactiveImprovementPercent)
+}
+
+func (g *URLTestGroup) dwellElapsed(now time.Time) bool {
+	dwell := g.minDwell
+	if dwell <= 0 {
+		dwell = DefaultMinDwell
+	}
+	return g.lastSwitch.IsZero() || now.Sub(g.lastSwitch) >= dwell
+}
+
+// decide returns the outbound to switch to (nil = keep current) and whether
+// it replaces an existing selection.
+func (g *URLTestGroup) decide(network string, current adapter.Outbound, pending *pendingSwitch, now time.Time) (adapter.Outbound, bool) {
+	best, bestSum, ok := g.best(network, now)
+	if current == nil {
+		*pending = pendingSwitch{}
+		if best == nil {
+			best, _ = g.Select(network)
+		}
+		return best, false
+	}
+	if !ok || best == nil || best == current {
+		*pending = pendingSwitch{}
+		return nil, false
+	}
+	curSum := g.summarize(current, now)
+
+	// Failover: the current outbound is confirmed down or has no usable
+	// measurement. Never delayed by the dwell time.
+	if !curSum.Valid || curSum.Down {
+		*pending = pendingSwitch{}
+		return best, true
+	}
+
+	// The current outbound still answers but is unstable (success rate below
+	// the threshold): move to a stable one right away.
+	if !curSum.Eligible {
+		if bestSum.Eligible {
+			*pending = pendingSwitch{}
+			return best, true
+		}
+		// Everything is unstable: avoid churning between bad nodes.
+		if clearlyBetter(bestSum, curSum, g.tolerance) && g.dwellElapsed(now) {
+			*pending = pendingSwitch{}
+			return best, true
 		}
 		return nil, false
 	}
-	return minOutbound, true
+
+	// The current outbound is healthy: only move proactively to a stable,
+	// clearly better candidate, confirmed by a newer probe round, and only
+	// after the minimal dwell time.
+	if !bestSum.Eligible || !clearlyBetter(bestSum, curSum, g.tolerance) {
+		*pending = pendingSwitch{}
+		return nil, false
+	}
+	if !g.startedAt.IsZero() && now.Sub(g.startedAt) < selectionWarmup {
+		*pending = pendingSwitch{}
+		return best, true
+	}
+	if pending.tag != best.Tag() {
+		*pending = pendingSwitch{tag: best.Tag(), firstSeen: bestSum.LastSampleAt}
+		return nil, false
+	}
+	if bestSum.LastSampleAt <= pending.firstSeen || !g.dwellElapsed(now) {
+		return nil, false
+	}
+	*pending = pendingSwitch{}
+	return best, true
+}
+
+// reportFailure forwards a real-traffic failure to the monitoring service,
+// which verifies it with a probe instead of dropping the outbound outright.
+func (g *URLTestGroup) reportFailure(ctx context.Context, detour adapter.Outbound, err error) {
+	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		return
+	}
+	if g.monitorDriven {
+		if monitor := monitoring.Get(g.ctx); monitor != nil {
+			monitor.ReportFailure(RealTag(detour))
+			return
+		}
+	}
+	g.history.DeleteURLTestHistory(detour.Tag())
 }
 
 func (g *URLTestGroup) loopCheck() {
@@ -454,22 +591,39 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 }
 
 func (g *URLTestGroup) performUpdateCheck() {
-	var updated bool
+	g.selectionAccess.Lock()
+	defer g.selectionAccess.Unlock()
+	now := time.Now()
+	var updated, selected bool
 	currentTCP := g.selectedOutboundTCP.Load()
-	if outbound, exists := g.Select(N.NetworkTCP); outbound != nil && (currentTCP == nil || (exists && outbound != currentTCP)) {
-		if currentTCP != nil {
+	if next, replaced := g.decide(N.NetworkTCP, currentTCP, &g.pendingTCP, now); next != nil && next != currentTCP {
+		if replaced {
+			g.logger.Info("switching outbound (tcp): ", tagOf(currentTCP), " -> ", next.Tag())
 			updated = true
 		}
-		g.selectedOutboundTCP.Store(outbound)
+		selected = true
+		g.selectedOutboundTCP.Store(next)
 	}
 	currentUDP := g.selectedOutboundUDP.Load()
-	if outbound, exists := g.Select(N.NetworkUDP); outbound != nil && (currentUDP == nil || (exists && outbound != currentUDP)) {
-		if currentUDP != nil {
+	if next, replaced := g.decide(N.NetworkUDP, currentUDP, &g.pendingUDP, now); next != nil && next != currentUDP {
+		if replaced {
+			g.logger.Info("switching outbound (udp): ", tagOf(currentUDP), " -> ", next.Tag())
 			updated = true
 		}
-		g.selectedOutboundUDP.Store(outbound)
+		selected = true
+		g.selectedOutboundUDP.Store(next)
+	}
+	if updated || (selected && g.lastSwitch.IsZero()) {
+		g.lastSwitch = now
 	}
 	if updated {
 		g.interruptGroup.Interrupt(g.interruptExternalConnections)
 	}
+}
+
+func tagOf(detour adapter.Outbound) string {
+	if detour == nil {
+		return "<none>"
+	}
+	return detour.Tag()
 }

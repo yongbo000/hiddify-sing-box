@@ -41,12 +41,14 @@ const (
 	defaultInterval       = 5 * time.Minute
 	defaultURLTest        = "https://www.gstatic.com/generate_204"
 
-	// recentLiveResultWindow is how long a successful live probe is trusted to
-	// outrank a failed re-probe. A fresh success (e.g. 106ms) followed within
-	// this window by a transient timeout must not be clobbered with
-	// TimeoutDelay, otherwise the scheduler re-probes immediately and the same
-	// transient timeout repeats.
-	recentLiveResultWindow = 10 * time.Second
+	// defaultConfirmDelay is how long to wait before re-probing an outbound
+	// whose probe just failed, to confirm (or clear) the suspected outage.
+	defaultConfirmDelay = 5 * time.Second
+
+	// globalEvidenceWindow is how recent a success through another outbound
+	// must be for a failure to be attributed to the failing node rather than
+	// to the local network.
+	globalEvidenceWindow = 30 * time.Second
 )
 
 // func RegisterService(registry *boxService.Registry) {
@@ -104,6 +106,16 @@ type OutboundMonitoring struct {
 
 	cycleSeq     uint64
 	cycleRunning atomic.Bool
+
+	// confirmDelay overrides defaultConfirmDelay (tests only).
+	confirmDelay time.Duration
+
+	// Local-connectivity evidence, guarded by evidenceAccess.
+	evidenceAccess  sync.Mutex
+	lastSuccessAt   time.Time
+	lastSuccessTag  string
+	lastReferenceAt time.Time
+	unattributed    map[string]struct{}
 
 	workerWG    sync.WaitGroup
 	schedulerWG sync.WaitGroup
@@ -170,6 +182,7 @@ func (m *OutboundMonitoring) getUrlTest(outboundTag string) *adapter.URLTestHist
 	}
 	state.mu.Lock()
 	his := state.history
+	his.Stats = state.history.Stats.Clone()
 	his.IsFromCache = state.from_cache
 	state.mu.Unlock()
 	return &his
@@ -690,11 +703,12 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string) (adapter
 	ctx, cancel := context.WithTimeout(parent, m.urlTestTimeout)
 	defer cancel()
 
-	delay, err := urltest.URLTest(ctx, m.urls[idx], out.outbound)
+	delay, total, err := urltest.URLTestDetailed(ctx, m.urls[idx], out.outbound)
 
 	his := adapter.URLTestHistory{
-		Time:  time.Now(),
-		Delay: delay,
+		Time:       time.Now(),
+		Delay:      delay,
+		TotalDelay: total,
 	}
 	if err != nil || delay >= TimeoutDelay {
 		his.Delay = TimeoutDelay
@@ -905,6 +919,14 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 	if !ok {
 		return nil
 	}
+	// Follow-up probes touch other outbounds' locks: run them only after this
+	// state's lock is released to avoid lock-order deadlocks between workers.
+	var followUps []func()
+	defer func() {
+		for _, followUp := range followUps {
+			followUp()
+		}
+	}()
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
@@ -912,38 +934,241 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 	state.priorityQueued = false
 	state.enqueuedCycle = 0
 	state.lastURL = outcome.url
+	state.passiveFailurePending = false
 
-	// A transient failure right after a fresh live success must not overwrite
-	// the good latency with TimeoutDelay: doing so marks the outbound invalid
-	// and makes the scheduler immediately re-probe, which reproduces the same
-	// transient timeout (observed on iPhone 16: 106ms success followed by a
-	// duplicate priority probe timing out at 5s).
-	if outcome.err != nil && !state.from_cache &&
-		state.history.Delay > 0 && state.history.Delay < TimeoutDelay &&
-		time.Since(state.history.Time) < recentLiveResultWindow {
-		state.invalid = false
-		// Keep the fresh live Delay/Time; the storage keeps the preserved delay
-		// instead of a fake TimeoutDelay entry.
+	now := time.Now()
+	succeeded := outcome.err == nil && outcome.history.Delay > 0 && outcome.history.Delay < TimeoutDelay
+	prevValid := !state.from_cache && state.history.Delay > 0 && state.history.Delay < TimeoutDelay
+
+	if succeeded {
+		if m.countsAsNetworkEvidence(state) {
+			pending := m.markGlobalSuccess(outcome.outboundTag, now)
+			if len(pending) > 0 {
+				followUps = append(followUps, func() {
+					for _, tag := range pending {
+						m.enqueueTask(&testTask{outboundTag: tag, cycleID: m.cycleSeqLoad(), priority: true})
+					}
+				})
+			}
+		}
+		state.history.Stats = urltest.RecordProbe(state.history.Stats, true, outcome.history.Delay, outcome.history.TotalDelay, now)
+	} else if !m.hasRecentGlobalSuccess(outcome.outboundTag, now) {
+		// No other outbound has proven the local network healthy recently:
+		// this failure cannot be attributed to the node (phone offline, weak
+		// signal, network switching). Do not count it; verify connectivity
+		// through another outbound first and re-probe this one afterwards.
+		m.markUnattributed(outcome.outboundTag)
+		followUps = append(followUps, func() { m.probeReference(outcome.outboundTag, now) })
+		if prevValid {
+			state.invalid = false
+			return &state.history
+		}
+		state.invalid = true
+		state.history.Delay = TimeoutDelay
+		state.history.TotalDelay = 0
+		state.history.Time = now
+		state.from_cache = false
 		m.history.StoreURLTestHistory(outcome.outboundTag, &state.history)
 		m.emitGroupEvent(state.groupTags)
 		return &state.history
+	} else {
+		stats := urltest.RecordProbe(state.history.Stats, false, 0, 0, now)
+		state.history.Stats = stats
+		if !stats.Down {
+			// Not yet confirmed: re-probe shortly so a real outage is
+			// confirmed within seconds while one transient failure is absorbed.
+			tag := outcome.outboundTag
+			followUps = append(followUps, func() { m.scheduleConfirmProbe(tag) })
+			if prevValid {
+				// Keep the last good delay so the node is not dropped (and the
+				// group does not flap) on a single transient failure.
+				state.invalid = false
+				m.cacheDirty.Store(true)
+				m.history.StoreURLTestHistory(outcome.outboundTag, &state.history)
+				m.emitGroupEvent(state.groupTags)
+				return &state.history
+			}
+		}
 	}
 
-	state.invalid = outcome.err != nil
-	if (outcome.history.Delay != state.history.Delay) || state.history.IpInfo == nil || (outcome.history.IpInfo != nil) {
-		m.cacheDirty.Store(true)
+	state.invalid = !succeeded
+	m.cacheDirty.Store(true)
+	if succeeded {
+		state.history.Delay = outcome.history.Delay
+		state.history.TotalDelay = outcome.history.TotalDelay
+	} else {
+		state.history.Delay = TimeoutDelay
+		state.history.TotalDelay = 0
 	}
-	state.history.Delay = outcome.history.Delay
 	state.history.Time = outcome.history.Time
+	if state.history.Time.IsZero() {
+		state.history.Time = now
+	}
 	state.from_cache = false
 	if outcome.history.IpInfo != nil && outcome.history.IpInfo.IP != "" {
 		state.history.IpInfo = outcome.history.IpInfo
-		state.ipUpdatedAt = time.Now()
+		state.ipUpdatedAt = now
 	}
 	m.history.StoreURLTestHistory(outcome.outboundTag, &state.history)
 
 	m.emitGroupEvent(state.groupTags)
 	return &state.history
+}
+
+// countsAsNetworkEvidence reports whether a successful probe through this
+// outbound proves the local network is healthy. Outbounds whose probe does
+// not actually reach the Internet (split-tunnel WireGuard reporting a
+// synthetic success, block/dns) must not vouch for connectivity.
+func (m *OutboundMonitoring) countsAsNetworkEvidence(state *outboundState) bool {
+	if state == nil || state.outbound == nil {
+		return false
+	}
+	if skipper, ok := state.outbound.(interface{ SkipURLTest() bool }); ok && skipper.SkipURLTest() {
+		return false
+	}
+	switch state.outbound.Type() {
+	case C.TypeBlock, C.TypeDNS:
+		return false
+	}
+	return true
+}
+
+// markGlobalSuccess records that the local network is healthy (a probe
+// through tag succeeded) and returns the outbounds whose failures could not
+// be attributed so far and must be re-probed now.
+func (m *OutboundMonitoring) markGlobalSuccess(tag string, now time.Time) []string {
+	m.evidenceAccess.Lock()
+	defer m.evidenceAccess.Unlock()
+	m.lastSuccessAt = now
+	m.lastSuccessTag = tag
+	if len(m.unattributed) == 0 {
+		return nil
+	}
+	pending := make([]string, 0, len(m.unattributed))
+	for pendingTag := range m.unattributed {
+		if pendingTag != tag {
+			pending = append(pending, pendingTag)
+		}
+	}
+	m.unattributed = nil
+	return pending
+}
+
+// hasRecentGlobalSuccess reports whether another outbound recently proved the
+// local network healthy, so that a failure of tag is attributable to tag.
+func (m *OutboundMonitoring) hasRecentGlobalSuccess(tag string, now time.Time) bool {
+	m.evidenceAccess.Lock()
+	defer m.evidenceAccess.Unlock()
+	if m.lastSuccessAt.IsZero() || m.lastSuccessTag == tag {
+		return false
+	}
+	return now.Sub(m.lastSuccessAt) <= globalEvidenceWindow
+}
+
+func (m *OutboundMonitoring) markUnattributed(tag string) {
+	m.evidenceAccess.Lock()
+	defer m.evidenceAccess.Unlock()
+	if m.unattributed == nil {
+		m.unattributed = make(map[string]struct{})
+	}
+	m.unattributed[tag] = struct{}{}
+}
+
+// probeReference probes one other outbound (the most recently healthy one)
+// to tell a local network outage apart from a node failure. Rate limited so a
+// long offline period does not turn into a probe storm.
+func (m *OutboundMonitoring) probeReference(failedTag string, now time.Time) {
+	m.evidenceAccess.Lock()
+	if !m.lastReferenceAt.IsZero() && now.Sub(m.lastReferenceAt) < globalEvidenceWindow {
+		m.evidenceAccess.Unlock()
+		return
+	}
+	m.lastReferenceAt = now
+	preferred := m.lastSuccessTag
+	m.evidenceAccess.Unlock()
+
+	reference := ""
+	if preferred != "" && preferred != failedTag {
+		if _, isGroup := m.groups[preferred]; !isGroup && m.countsAsNetworkEvidence(m.getState(preferred)) {
+			reference = preferred
+		}
+	}
+	if reference == "" {
+		var bestScore uint32
+		for tag, state := range m.outbounds {
+			if tag == failedTag {
+				continue
+			}
+			if _, isGroup := m.groups[tag]; isGroup {
+				continue
+			}
+			if shouldSkipIPLookup(tag, state.outbound) || !m.countsAsNetworkEvidence(state) {
+				continue
+			}
+			state.mu.Lock()
+			history := state.history
+			state.mu.Unlock()
+			summary := urltest.Summarize(&history, now)
+			if reference == "" || summary.Score < bestScore {
+				reference = tag
+				bestScore = summary.Score
+			}
+		}
+	}
+	if reference == "" {
+		return
+	}
+	m.logger.Debug("verifying local connectivity through ", reference, " after ", failedTag, " failed")
+	m.enqueueTask(&testTask{outboundTag: reference, cycleID: m.cycleSeqLoad(), priority: true})
+}
+
+// scheduleConfirmProbe re-probes an outbound shortly after a failed probe so a
+// real outage is confirmed (FailureThreshold) within seconds, while a single
+// transient failure is absorbed without switching nodes.
+func (m *OutboundMonitoring) scheduleConfirmProbe(tag string) {
+	delay := m.confirmDelay
+	if delay <= 0 {
+		delay = defaultConfirmDelay
+	}
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		m.enqueueTask(&testTask{outboundTag: tag, cycleID: m.cycleSeqLoad(), priority: true})
+	}()
+}
+
+func (m *OutboundMonitoring) cycleSeqLoad() uint64 {
+	return atomic.LoadUint64(&m.cycleSeq)
+}
+
+// ReportFailure records a real-traffic failure (dial / listen error) on an
+// outbound. It never removes the outbound by itself: it marks it suspicious
+// and triggers an immediate probe; only a failed probe confirms the outage.
+func (m *OutboundMonitoring) ReportFailure(tag string) {
+	if _, isGroup := m.groups[tag]; isGroup {
+		return
+	}
+	state := m.getState(tag)
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	if state.passiveFailurePending {
+		state.mu.Unlock()
+		return
+	}
+	if next := urltest.RecordPassiveFailure(state.history.Stats); next != nil {
+		state.history.Stats = next
+	}
+	state.passiveFailurePending = true
+	state.mu.Unlock()
+	m.logger.Debug("outbound ", tag, " reported a traffic failure, probing")
+	m.enqueueTask(&testTask{outboundTag: tag, cycleID: m.cycleSeqLoad(), priority: true})
 }
 
 func (m *OutboundMonitoring) collectCycleTargets() []string {
@@ -1146,6 +1371,10 @@ type outboundState struct {
 	// lookups to ipRefreshInterval. Guarded by mu.
 	ipUpdatedAt time.Time
 
+	// passiveFailurePending is set when real traffic failed on this outbound
+	// and a verification probe has not reported back yet. Guarded by mu.
+	passiveFailurePending bool
+
 	history adapter.URLTestHistory
 }
 
@@ -1179,6 +1408,7 @@ func (m *OutboundMonitoring) saveHistory() error {
 	for tag, state := range m.outbounds {
 		state.mu.Lock()
 		h := state.history
+		h.Stats = state.history.Stats.Clone()
 		state.mu.Unlock()
 		history.OutboundData[tag] = &h
 	}

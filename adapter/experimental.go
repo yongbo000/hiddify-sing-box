@@ -46,6 +46,44 @@ type URLTestHistory struct {
 	Delay       uint16    `json:"delay"`
 	IpInfo      *IpInfo   `json:"ipinfo"`
 	IsFromCache bool      `json:"from_cache"`
+	// TotalDelay is the handshake-inclusive duration (dial + TLS + first
+	// response) of the latest probe. Unlike Delay (pure RTT with
+	// UnifiedDelay) it reflects packet loss through retransmissions.
+	TotalDelay uint16 `json:"total_delay,omitempty"`
+	// Stats is the rolling stability window of this outbound. It is treated
+	// as an immutable snapshot once published to a URLTestHistoryStorage:
+	// writers must replace the pointer (see Clone) instead of mutating it.
+	Stats *URLTestStats `json:"stats,omitempty"`
+}
+
+// URLTestSample is one probe result kept in the stability window.
+type URLTestSample struct {
+	At    int64  `json:"at"`          // unix seconds
+	OK    bool   `json:"ok"`          // probe succeeded
+	Delay uint16 `json:"d,omitempty"` // RTT (ms)
+	Total uint16 `json:"t,omitempty"` // handshake-inclusive duration (ms)
+}
+
+// URLTestStats is the per-outbound stability state used for
+// stability-first automatic selection.
+type URLTestStats struct {
+	Samples              []URLTestSample `json:"samples,omitempty"`
+	ConsecutiveFailures  uint8           `json:"-"`
+	ConsecutiveSuccesses uint8           `json:"-"`
+	// Down marks an outbound whose failure was confirmed by consecutive
+	// failed probes. It stays out of automatic selection until it recovers
+	// with consecutive successful probes (probation).
+	Down bool `json:"-"`
+}
+
+// Clone returns a deep copy (nil-safe).
+func (s *URLTestStats) Clone() *URLTestStats {
+	if s == nil {
+		return nil
+	}
+	cloned := *s
+	cloned.Samples = append([]URLTestSample(nil), s.Samples...)
+	return &cloned
 }
 
 type URLTestHistoryStorage interface {

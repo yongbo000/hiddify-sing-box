@@ -66,9 +66,19 @@ func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTes
 	if old, ok := s.delayHistory[tag]; ok && history != nil {
 		old.Delay = history.Delay
 		old.Time = history.Time
+		old.TotalDelay = history.TotalDelay
 		if history.IpInfo != nil {
 			old.IpInfo = history.IpInfo
 		}
+		// Stats are published as an immutable snapshot; entries written
+		// without stats (e.g. DeleteURLTestHistory) keep the previous window.
+		if history.Stats != nil {
+			old.Stats = history.Stats.Clone()
+		}
+	} else if history != nil {
+		stored := *history
+		stored.Stats = history.Stats.Clone()
+		s.delayHistory[tag] = &stored
 	} else {
 		s.delayHistory[tag] = history
 	}
@@ -104,6 +114,16 @@ func (s *HistoryStorage) Close() error {
 }
 
 func URLTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err error) {
+	t, _, err = URLTestDetailed(ctx, link, detour)
+	return
+}
+
+// URLTestDetailed probes link through detour and returns both the reported
+// delay t (pure RTT when UnifiedDelay is enabled) and total, the
+// handshake-inclusive duration from dial start to the first response. total
+// is the more loss-sensitive signal: TCP retransmissions during the proxy and
+// TLS handshakes show up there while a warm-connection RTT hides them.
+func URLTestDetailed(ctx context.Context, link string, detour N.Dialer) (t uint16, total uint16, err error) {
 	if detour == nil {
 		err = fmt.Errorf("urltest dialer is nil")
 		return
@@ -126,7 +146,8 @@ func URLTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 		}
 	}
 
-	start := time.Now()
+	begin := time.Now()
+	start := begin
 	instance, err := detour.DialContext(ctx, "tcp", M.ParseSocksaddrHostPortStr(hostname, port))
 	if err != nil {
 		return
@@ -171,7 +192,8 @@ func URLTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 	}
 	resp.Body.Close()
 
-	t = uint16(time.Since(start) / time.Millisecond)
+	t = clampMillis(time.Since(start))
+	total = clampMillis(time.Since(begin))
 
 	if IsUnifiedDelayFromContext(ctx) {
 		select {
@@ -185,7 +207,18 @@ func URLTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 			return
 		}
 		resp.Body.Close()
-		t = uint16(time.Since(second) / time.Millisecond) //to avid timeout in the second call
+		t = clampMillis(time.Since(second)) //to avid timeout in the second call
 	}
 	return
+}
+
+func clampMillis(d time.Duration) uint16 {
+	ms := d / time.Millisecond
+	if ms >= 65535 {
+		return 65534
+	}
+	if ms < 1 {
+		return 1
+	}
+	return uint16(ms)
 }
