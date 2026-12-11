@@ -195,7 +195,7 @@ func URLTestDetailed(ctx context.Context, link string, detour N.Dialer) (t uint1
 	t = clampMillis(time.Since(start))
 	total = clampMillis(time.Since(begin))
 
-	if IsUnifiedDelayFromContext(ctx) {
+	if IsUnifiedDelayFromContext(ctx) && !resp.Close {
 		select {
 		case <-ctx.Done():
 			return

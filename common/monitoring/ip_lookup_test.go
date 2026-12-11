@@ -502,6 +502,59 @@ func TestTesterSkipURLTestUsesLocalIP(t *testing.T) {
 	}
 }
 
+func TestTesterSplitTunnelURLProbesRealServiceAndKeepsLocalIP(t *testing.T) {
+	m, _ := newIPTesterMonitoring(t)
+
+	var splitHits atomic.Int32
+	splitServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		splitHits.Add(1)
+		time.Sleep(5 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer splitServer.Close()
+
+	m.splitTunnelURL = splitServer.URL
+	addIPTestOutbound(m, &ipTestOutbound{
+		tag:      "wg-split",
+		typeName: "wireguard",
+		dialAddr: splitServer.Listener.Addr().String(),
+		localIP:  "10.0.0.2",
+		skip:     true,
+	})
+
+	var lookupCalls atomic.Int32
+	m.ipLookupFn = func(ctx context.Context, detour N.Dialer) (*adapter.IpInfo, error) {
+		lookupCalls.Add(1)
+		return &adapter.IpInfo{IP: "203.0.113.9"}, nil
+	}
+
+	history, err := m.tester(context.Background(), "wg-split")
+	if err != nil {
+		t.Fatalf("tester() error = %v", err)
+	}
+	if splitHits.Load() == 0 {
+		t.Fatal("expected split-tunnel server to be probed")
+	}
+	if history.Delay < 4 || history.Delay >= TimeoutDelay {
+		t.Fatalf("tester() delay = %d, want real measured delay >= 4ms", history.Delay)
+	}
+	if history.TotalDelay < history.Delay {
+		t.Fatalf("tester() totalDelay = %d < delay %d", history.TotalDelay, history.Delay)
+	}
+	if history.IpInfo == nil || history.IpInfo.IP != "10.0.0.2" {
+		t.Fatalf("tester() IpInfo = %+v, want local IP 10.0.0.2", history.IpInfo)
+	}
+	if lookupCalls.Load() != 0 {
+		t.Fatalf("ipLookupFn calls = %d, want 0 for split-tunnel WireGuard", lookupCalls.Load())
+	}
+
+	splitServer.Close()
+	failed, err := m.tester(context.Background(), "wg-split")
+	if err == nil || failed.Delay != TimeoutDelay {
+		t.Fatalf("tester() after close = (delay=%d, err=%v), want TimeoutDelay and error", failed.Delay, err)
+	}
+}
+
 func TestTesterSkipsIPLookupForHiddenAndInternalOutbounds(t *testing.T) {
 	for _, test := range []struct {
 		name     string

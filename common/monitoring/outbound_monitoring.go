@@ -74,6 +74,7 @@ type OutboundMonitoring struct {
 	pauseCallback    *list.Element[pause.Callback]
 	started          bool
 	urls             []string
+	splitTunnelURL   string
 	currentLinkIndex atomic.Uint32
 	access           sync.Mutex
 	idleTimeout      time.Duration
@@ -283,6 +284,7 @@ func NewOutboundMonitoring(ctx context.Context, logger log.ContextLogger, option
 		ctx:             ctx,
 		cancel:          cancel,
 		urls:            cloned,
+		splitTunnelURL:  strings.TrimSpace(options.SplitTunnelURL),
 		pause:           service.FromContext[pause.Manager](ctx),
 		started:         false,
 		logger:          logger,
@@ -695,15 +697,34 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string) (adapter
 	idx := m.currentLinkIndex.Load()
 
 	if skipper, ok := out.outbound.(interface{ SkipURLTest() bool }); ok && skipper.SkipURLTest() {
-		his := adapter.URLTestHistory{Time: time.Now(), Delay: 1}
-		// A split-tunnel WireGuard endpoint cannot reach an Internet URL, but
-		// its own tunnel interface address is still valuable: report it instead
-		// of the "unknown IP" placeholder.
+		var localIPInfo *adapter.IpInfo
+		// A split-tunnel WireGuard endpoint cannot reach a public IP lookup
+		// service; report its tunnel interface address instead of "unknown".
 		if localIP, ok := out.outbound.(interface{ LocalIP() string }); ok {
 			if ip := localIP.LocalIP(); ip != "" {
-				his.IpInfo = &adapter.IpInfo{IP: ip}
+				localIPInfo = &adapter.IpInfo{IP: ip}
 			}
 		}
+		if m.splitTunnelURL == "" {
+			return adapter.URLTestHistory{Time: time.Now(), Delay: 1, IpInfo: localIPInfo}, nil
+		}
+
+		ctx, cancel := context.WithTimeout(parent, m.urlTestTimeout)
+		defer cancel()
+
+		delay, total, err := urltest.URLTestDetailed(ctx, m.splitTunnelURL, out.outbound)
+		his := adapter.URLTestHistory{
+			Time:       time.Now(),
+			Delay:      delay,
+			TotalDelay: total,
+			IpInfo:     localIPInfo,
+		}
+		if err != nil || delay >= TimeoutDelay {
+			his.Delay = TimeoutDelay
+			m.logger.Warn("outbound ", tag, " split-tunnel URL test failed: ", err)
+			return his, err
+		}
+		m.logger.Info("outbound ", tag, " split-tunnel probe (", his.Delay, "ms)")
 		return his, nil
 	}
 
@@ -1036,7 +1057,7 @@ func (m *OutboundMonitoring) countsAsNetworkEvidence(state *outboundState) bool 
 		return false
 	}
 	if skipper, ok := state.outbound.(interface{ SkipURLTest() bool }); ok && skipper.SkipURLTest() {
-		return false
+		return m.splitTunnelURL != ""
 	}
 	switch state.outbound.Type() {
 	case C.TypeBlock, C.TypeDNS:

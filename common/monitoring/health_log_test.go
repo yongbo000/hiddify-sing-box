@@ -111,3 +111,26 @@ func TestHealthIgnoresLocalOutageAndSyntheticProbes(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthRecordsSplitTunnelProbesWhenURLConfigured(t *testing.T) {
+	m := newTestMonitoring(t, "a")
+	m.splitTunnelURL = "https://internal.example"
+	m.outbounds["split-wg"] = &outboundState{outbound: skipURLTestOutbound{newFakeOutbound("split-wg")}, groupTags: []string{}}
+	m.confirmDelay = time.Hour
+
+	succeed(m, "split-wg", 35)
+	succeed(m, "a", 120)
+	fail(m, "split-wg")
+
+	since := time.Now().Add(-time.Hour)
+	series := m.HealthHistory([]string{"split-wg"}, since, time.Hour)
+	if len(series) != 1 {
+		t.Fatalf("HealthHistory len = %d, want 1", len(series))
+	}
+	if series[0].Total.Probes != 2 || series[0].Total.Successes != 1 {
+		t.Fatalf("split-wg total = %+v, want 2 probes / 1 success", series[0].Total)
+	}
+	if series[0].Total.AvgDelay != 35 {
+		t.Fatalf("split-wg avgDelay = %d, want 35", series[0].Total.AvgDelay)
+	}
+}
